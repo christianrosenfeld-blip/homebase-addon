@@ -24,13 +24,15 @@ ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "tu
 # Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
 SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base"}
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "sensor", "binary_sensor")
-KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level")
+KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type")
 
+# Technische Schalter von Saugern und Waschmaschine (Kindersicherung usw.) bleiben weg.
 # Lichter, Schalter, Szenen + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
 ENTITY_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
     "{%- set ids = (states.light | map(attribute='entity_id') | list)"
-    " + (states.switch | map(attribute='entity_id') | list)"
+    " + (states.switch | map(attribute='entity_id')"
+    " | reject('in', integration_entities('roborock') + integration_entities('home_connect')) | list)"
     " + (states.scene | map(attribute='entity_id') | list)"
     " + (states.vacuum | map(attribute='entity_id') | list)"
     " + (integration_entities('home_connect') | select('match', '^(sensor|binary_sensor)\\\\.') | list) -%}"
@@ -62,7 +64,11 @@ def slim(st: dict) -> dict:
         "entity_id": st["entity_id"],
         "name": str(a.get("friendly_name") or st["entity_id"])[:120],
         "state": str(st.get("state", ""))[:255],
-        "attributes": {k: a[k] for k in KEEP_ATTRS if k in a},
+        "attributes": {
+            **{k: a[k] for k in KEEP_ATTRS if k in a},
+            # Lichtgruppen (z. B. Hue-Räume) nennen ihre Mitglieder unter entity_id
+            **({"members": [str(m) for m in a["entity_id"]][:50]} if isinstance(a.get("entity_id"), list) else {}),
+        },
     }
 
 

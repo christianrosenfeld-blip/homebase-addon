@@ -107,6 +107,12 @@ class ConnectorTest(unittest.TestCase):
             os.environ.pop("HASSIO_TOKEN", None)
             os.environ.pop("SUPERVISOR_TOKEN", None)
 
+    def test_slim_keeps_group_members(self):
+        st = {"entity_id": "light.flur", "state": "on", "attributes": {
+            "friendly_name": "Flur", "is_hue_group": True, "hue_type": "room", "entity_id": ["light.flur_1", "light.flur_2"], "hue_scenes": ["x"]}}
+        a = run.slim(st)["attributes"]
+        self.assertEqual(a, {"is_hue_group": True, "hue_type": "room", "members": ["light.flur_1", "light.flur_2"]})
+
 
 if __name__ == "__main__":
     unittest.main()
