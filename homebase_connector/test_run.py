@@ -1,0 +1,100 @@
+import base64
+import json
+import unittest
+
+import run
+
+
+def code(u="https://abc.supabase.co", k="sb_publishable_x", t="hbc_" + "a" * 64):
+    return base64.urlsafe_b64encode(json.dumps({"u": u, "k": k, "t": t}).encode()).decode().rstrip("=")
+
+
+class FakeWorld:
+    def __init__(self):
+        self.states = [
+            {"entity_id": "light.wohnzimmer", "state": "off", "attributes": {"friendly_name": "Wohnzimmer", "brightness": None, "rgb_color": [1, 2, 3]}},
+            {"entity_id": "scene.abend", "state": "unknown", "attributes": {"friendly_name": "Abend"}},
+            {"entity_id": "lock.haustuer", "state": "locked", "attributes": {"friendly_name": "Haustür"}},
+        ]
+        self.calls = []
+        self.commands = []
+
+    def __call__(self, method, url, headers, body=None, timeout=10):
+        self.calls.append((method, url, headers, body))
+        if url.endswith("/template"):
+            return [["light.wohnzimmer", "Wohnzimmer"], ["scene.abend", ""], ["lock.haustuer", "Flur"]]
+        if url.endswith("/states"):
+            return self.states
+        if url.endswith("/rpc/connector_pull"):
+            c, self.commands = self.commands, []
+            return c
+        return None
+
+
+class ConnectorTest(unittest.TestCase):
+    def setUp(self):
+        self.w = FakeWorld()
+        self.c = run.Connector(run.decode_code(code()), "ha-token", self.w)
+
+    def rpcs(self, fn):
+        return [b for m, u, h, b in self.w.calls if u.endswith("/rpc/" + fn)]
+
+    def test_code(self):
+        self.assertEqual(run.decode_code(code())["url"], "https://abc.supabase.co")
+        with self.assertRaises(Exception):
+            run.decode_code(code(u="http://unsicher"))
+        with self.assertRaises(Exception):
+            run.decode_code("kaputt")
+
+    def test_full_sync_sends_only_allowed_domains_and_slim_attributes(self):
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        body = self.rpcs("connector_sync")[0]
+        ids = [d["entity_id"] for d in body["p_devices"]]
+        self.assertEqual(sorted(ids), ["light.wohnzimmer", "scene.abend"])
+        self.assertTrue(body["p_full"])
+        light = next(d for d in body["p_devices"] if d["entity_id"] == "light.wohnzimmer")
+        self.assertEqual(light["area"], "Wohnzimmer")
+        self.assertNotIn("rgb_color", light["attributes"])
+        # Schlüssel nur als apikey, nicht als Bearer (neuer publishable key)
+        h = [h for m, u, h, b in self.w.calls if "/rpc/" in u][0]
+        self.assertEqual(h, {"apikey": "sb_publishable_x"})
+
+    def test_partial_sync_only_changes(self):
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        self.assertEqual(self.c.sync(full=False), 0)
+        self.w.states[0] = {**self.w.states[0], "state": "on"}
+        self.assertEqual(self.c.sync(full=False), 1)
+        self.assertEqual(self.rpcs("connector_sync")[-1]["p_devices"][0]["state"], "on")
+
+    def test_pull_executes_allowed_and_rejects_rest(self):
+        self.w.commands = [
+            {"id": 1, "entity_id": "light.wohnzimmer", "domain": "light", "action": "turn_on", "data": {"brightness_pct": 40}},
+            {"id": 2, "entity_id": "lock.haustuer", "domain": "lock", "action": "unlock", "data": {}},
+            {"id": 3, "entity_id": "light.x", "domain": "light", "action": "turn_on", "data": {"brightness_pct": 400}},
+            {"id": 4, "entity_id": "scene.abend", "domain": "scene", "action": "turn_off", "data": {}},
+            {"id": 5, "entity_id": "lock.haustuer", "domain": "light", "action": "turn_on", "data": {}},
+        ]
+        self.assertEqual(self.c.pull(), 5)
+        services = [(u, b) for m, u, h, b in self.w.calls if "/services/" in u]
+        self.assertEqual(len(services), 1)
+        self.assertTrue(services[0][0].endswith("/services/light/turn_on"))
+        self.assertEqual(services[0][1], {"entity_id": "light.wohnzimmer", "brightness_pct": 40})
+        self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [2, 3, 4, 5])
+
+    def test_vacuum_start_and_dock_map_to_vacuum_services(self):
+        self.w.commands = [
+            {"id": 1, "entity_id": "vacuum.robbi", "domain": "vacuum", "action": "turn_on", "data": {}},
+            {"id": 2, "entity_id": "vacuum.robbi", "domain": "vacuum", "action": "turn_off", "data": {}},
+            {"id": 3, "entity_id": "vacuum.robbi", "domain": "vacuum", "action": "toggle", "data": {}},
+            {"id": 4, "entity_id": "vacuum.robbi", "domain": "vacuum", "action": "turn_on", "data": {"brightness_pct": 50}},
+        ]
+        self.c.pull()
+        urls = [u for m, u, h, b in self.w.calls if "/services/" in u]
+        self.assertEqual([u.split("/services/")[1] for u in urls], ["vacuum/start", "vacuum/return_to_base"])
+        self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [3, 4])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,182 @@
+"""HOMEBASE Connector: verbindet Home Assistant mit HOMEBASE.
+
+Nur ausgehende Verbindungen:
+  - zu Home Assistant über den Supervisor-Proxy (SUPERVISOR_TOKEN, nichts konfigurieren)
+  - zu HOMEBASE (Supabase) über drei RPC-Funktionen, angemeldet mit einem Connector-Token
+
+Ausschließlich Python-Standardbibliothek.
+"""
+import base64
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("homebase")
+
+HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
+ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "turn_off", "toggle"}, "scene": {"turn_on"},
+           "vacuum": {"turn_on", "turn_off"}}
+# Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
+SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base"}
+SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "sensor", "binary_sensor")
+KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level")
+
+# Lichter, Schalter, Szenen + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
+ENTITY_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- set ids = (states.light | map(attribute='entity_id') | list)"
+    " + (states.switch | map(attribute='entity_id') | list)"
+    " + (states.scene | map(attribute='entity_id') | list)"
+    " + (states.vacuum | map(attribute='entity_id') | list)"
+    " + (integration_entities('home_connect') | select('match', '^(sensor|binary_sensor)\\\\.') | list) -%}"
+    "{%- for e in ids | unique -%}{%- set ns.out = ns.out + [[e, area_name(e) or '']] -%}{%- endfor -%}"
+    "{{ ns.out | to_json }}"
+)
+
+
+def decode_code(code: str) -> dict:
+    """Verbindungscode aus HOMEBASE: base64url(JSON {u: Supabase-URL, k: öffentlicher Schlüssel, t: Token})."""
+    code = code.strip()
+    cfg = json.loads(base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)))
+    if not str(cfg.get("u", "")).startswith("https://") or not str(cfg.get("t", "")).startswith("hbc_") or not cfg.get("k"):
+        raise ValueError("Verbindungscode ungültig")
+    return {"url": cfg["u"].rstrip("/"), "key": cfg["k"], "token": cfg["t"]}
+
+
+def http(method: str, url: str, headers: dict, body=None, timeout: float = 10):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else None
+
+
+def slim(st: dict) -> dict:
+    a = st.get("attributes", {}) or {}
+    return {
+        "entity_id": st["entity_id"],
+        "name": str(a.get("friendly_name") or st["entity_id"])[:120],
+        "state": str(st.get("state", ""))[:255],
+        "attributes": {k: a[k] for k in KEEP_ATTRS if k in a},
+    }
+
+
+def valid_command(c: dict) -> bool:
+    """Zweite Sicherung neben der Datenbank: nur erlaubte Aktionen und Daten."""
+    dom = str(c.get("entity_id", "")).split(".")[0]
+    if dom != c.get("domain") or c.get("action") not in ALLOWED.get(dom, set()):
+        return False
+    data = c.get("data") or {}
+    if data == {}:
+        return True
+    if dom != "light" or set(data) != {"brightness_pct"}:
+        return False
+    v = data["brightness_pct"]
+    return isinstance(v, (int, float)) and 1 <= v <= 100
+
+
+class Connector:
+    def __init__(self, cfg: dict, ha_token: str, http_fn=http):
+        self.cfg, self.ha_token, self.http = cfg, ha_token, http_fn
+        self.areas: dict[str, str] = {}
+        self.sent: dict[str, dict] = {}
+
+    # --- Home Assistant
+    def ha(self, method: str, path: str, body=None):
+        return self.http(method, HA_API + path, {"Authorization": f"Bearer {self.ha_token}"}, body)
+
+    def refresh_entities(self):
+        rendered = self.ha("POST", "/template", {"template": ENTITY_TEMPLATE})
+        pairs = json.loads(rendered) if isinstance(rendered, str) else rendered
+        self.areas = {e: a for e, a in pairs if e.split(".")[0] in SYNC_DOMAINS}
+
+    def current(self) -> dict[str, dict]:
+        out = {}
+        for st in self.ha("GET", "/states") or []:
+            if st.get("entity_id") in self.areas:
+                d = slim(st)
+                d["area"] = self.areas[st["entity_id"]]
+                out[d["entity_id"]] = d
+        return out
+
+    # --- HOMEBASE
+    def rpc(self, fn: str, body: dict):
+        h = {"apikey": self.cfg["key"]}
+        if self.cfg["key"].startswith("eyJ"):  # alter anon-Schlüssel (JWT) zusätzlich als Bearer
+            h["Authorization"] = f"Bearer {self.cfg['key']}"
+        return self.http("POST", f"{self.cfg['url']}/rest/v1/rpc/{fn}", h, body)
+
+    def sync(self, full: bool):
+        now = self.current()
+        changed = list(now.values()) if full else [d for e, d in now.items() if self.sent.get(e) != d]
+        if changed or full:
+            self.rpc("connector_sync", {"p_token": self.cfg["token"], "p_devices": changed, "p_full": full})
+            self.sent = now if full else {**self.sent, **{d["entity_id"]: d for d in changed}}
+        return len(changed)
+
+    def pull(self) -> int:
+        cmds = self.rpc("connector_pull", {"p_token": self.cfg["token"]}) or []
+        for c in cmds:
+            if not valid_command(c):
+                log.warning("Befehl abgelehnt: %s", c)
+                self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": "nicht erlaubt"})
+                continue
+            try:
+                service = SERVICE_MAP.get((c["domain"], c["action"]), c["action"])
+                self.ha("POST", f"/services/{c['domain']}/{service}", {"entity_id": c["entity_id"], **(c.get("data") or {})})
+            except Exception as err:  # noqa: BLE001
+                log.warning("Befehl fehlgeschlagen: %s", err)
+                self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": str(err)[:300]})
+        return len(cmds)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    with open("/data/options.json", encoding="utf-8") as f:
+        code = json.load(f).get("code", "")
+    try:
+        cfg = decode_code(code)
+    except Exception:  # noqa: BLE001
+        log.error("Kein gültiger Verbindungscode. In HOMEBASE unter Haushalt → Zuhause erzeugen und hier eintragen.")
+        time.sleep(300)
+        return
+    conn = Connector(cfg, os.environ["SUPERVISOR_TOKEN"])
+    log.info("HOMEBASE Connector startet (%s)", cfg["url"])
+    last_full = last_states = 0.0
+    backoff = 2.0
+    while True:
+        try:
+            t = time.monotonic()
+            if t - last_full > 60:
+                conn.refresh_entities()
+                n = conn.sync(full=True)
+                last_full = last_states = t
+                log.info("Vollständiger Abgleich: %d Geräte", n)
+            elif t - last_states > 3:
+                conn.sync(full=False)
+                last_states = t
+            if conn.pull():
+                time.sleep(0.7)
+                conn.sync(full=False)
+                last_states = time.monotonic()
+            backoff = 2.0
+            time.sleep(2)
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403) or b"invalid token" in (err.read() or b""):
+                log.error("HOMEBASE lehnt den Verbindungscode ab. Bitte neu erzeugen.")
+                time.sleep(300)
+            else:
+                log.warning("HTTP-Fehler %s, neuer Versuch in %.0f s", err.code, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 120)
+        except Exception as err:  # noqa: BLE001
+            log.warning("Fehler: %s, neuer Versuch in %.0f s", err, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+
+
+if __name__ == "__main__":
+    main()

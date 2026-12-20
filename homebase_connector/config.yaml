@@ -1,0 +1,16 @@
+name: HOMEBASE Connector
+version: "0.1.0"
+slug: homebase_connector
+description: Verbindet Home Assistant sicher mit HOMEBASE. Nur ausgehende Verbindungen, keine Zugangsdaten verlassen das Zuhause.
+url: https://github.com/christianrosenfeld-blip/homebase-addon
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+homeassistant_api: true
+options:
+  code: ""
+schema:
+  code: password
