@@ -113,6 +113,21 @@ class ConnectorTest(unittest.TestCase):
         a = run.slim(st)["attributes"]
         self.assertEqual(a, {"is_hue_group": True, "hue_type": "room", "members": ["light.flur_1", "light.flur_2"]})
 
+    def test_climate_only_set_temperature_in_range(self):
+        self.w.commands = [
+            {"id": 1, "entity_id": "climate.bad", "domain": "climate", "action": "set_temperature", "data": {"temperature": 21.5}},
+            {"id": 2, "entity_id": "climate.bad", "domain": "climate", "action": "set_temperature", "data": {"temperature": 35}},
+            {"id": 3, "entity_id": "climate.bad", "domain": "climate", "action": "turn_off", "data": {}},
+            {"id": 4, "entity_id": "climate.bad", "domain": "climate", "action": "set_temperature", "data": {}},
+            {"id": 5, "entity_id": "light.x", "domain": "light", "action": "turn_on", "data": {"temperature": 20}},
+        ]
+        self.c.pull()
+        services = [(u, b) for m, u, h, b in self.w.calls if "/services/" in u]
+        self.assertEqual(len(services), 1)
+        self.assertTrue(services[0][0].endswith("/services/climate/set_temperature"))
+        self.assertEqual(services[0][1], {"entity_id": "climate.bad", "temperature": 21.5})
+        self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [2, 3, 4, 5])
+
 
 if __name__ == "__main__":
     unittest.main()

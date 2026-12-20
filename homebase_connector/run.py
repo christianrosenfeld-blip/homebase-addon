@@ -20,14 +20,15 @@ log = logging.getLogger("homebase")
 
 HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "turn_off", "toggle"}, "scene": {"turn_on"},
-           "vacuum": {"turn_on", "turn_off"}}
+           "vacuum": {"turn_on", "turn_off"}, "climate": {"set_temperature"}}
 # Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
 SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base"}
-SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "sensor", "binary_sensor")
-KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type")
+SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
+KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
+              "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action")
 
 # Technische Schalter von Saugern und Waschmaschine (Kindersicherung usw.) bleiben weg.
-# Lichter, Schalter, Szenen + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
+# Lichter, Schalter, Szenen, Sauger, Heizung, Fenster-/Türsensoren + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
 ENTITY_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
     "{%- set ids = (states.light | map(attribute='entity_id') | list)"
@@ -35,6 +36,9 @@ ENTITY_TEMPLATE = (
     " | reject('in', integration_entities('roborock') + integration_entities('home_connect')) | list)"
     " + (states.scene | map(attribute='entity_id') | list)"
     " + (states.vacuum | map(attribute='entity_id') | list)"
+    " + (states.climate | map(attribute='entity_id') | list)"
+    " + (states.binary_sensor | selectattr('attributes.device_class', 'defined')"
+    " | selectattr('attributes.device_class', 'in', ['window', 'door', 'opening']) | map(attribute='entity_id') | list)"
     " + (integration_entities('home_connect') | select('match', '^(sensor|binary_sensor)\\\\.') | list) -%}"
     "{%- for e in ids | unique -%}{%- set ns.out = ns.out + [[e, area_name(e) or '']] -%}{%- endfor -%}"
     "{{ ns.out | to_json }}"
@@ -79,7 +83,10 @@ def valid_command(c: dict) -> bool:
         return False
     data = c.get("data") or {}
     if data == {}:
-        return True
+        return dom != "climate"
+    if dom == "climate":
+        v = data.get("temperature") if set(data) == {"temperature"} else None
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and 5 <= v <= 30
     if dom != "light" or set(data) != {"brightness_pct"}:
         return False
     v = data["brightness_pct"]
