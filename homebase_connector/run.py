@@ -181,11 +181,11 @@ def main():
                 conn.sync(full=False)
                 last_states = t
             if conn.pull():
-                time.sleep(0.7)
+                time.sleep(0.4)
                 conn.sync(full=False)
                 last_states = time.monotonic()
             backoff = 2.0
-            time.sleep(2)
+            time.sleep(1)
         except urllib.error.HTTPError as err:
             if err.code in (401, 403) or b"invalid token" in (err.read() or b""):
                 log.error("HOMEBASE lehnt den Verbindungscode ab. Bitte neu erzeugen.")
