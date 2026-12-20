@@ -95,6 +95,18 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual([u.split("/services/")[1] for u in urls], ["vacuum/start", "vacuum/return_to_base"])
         self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [3, 4])
 
+    def test_supervisor_token_from_env(self):
+        import os
+        os.environ.pop("SUPERVISOR_TOKEN", None)
+        os.environ["HASSIO_TOKEN"] = "abc"
+        try:
+            self.assertEqual(run.supervisor_token(), "abc")
+            os.environ["SUPERVISOR_TOKEN"] = "xyz"
+            self.assertEqual(run.supervisor_token(), "xyz")
+        finally:
+            os.environ.pop("HASSIO_TOKEN", None)
+            os.environ.pop("SUPERVISOR_TOKEN", None)
+
 
 if __name__ == "__main__":
     unittest.main()

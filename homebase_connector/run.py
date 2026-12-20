@@ -10,6 +10,8 @@ import base64
 import json
 import logging
 import os
+import signal
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -133,7 +135,22 @@ class Connector:
         return len(cmds)
 
 
+def supervisor_token() -> str:
+    """Token, den der Supervisor jedem Add-on mitgibt (Umgebung oder s6-Umgebungsdatei)."""
+    for name in ("SUPERVISOR_TOKEN", "HASSIO_TOKEN"):
+        if os.environ.get(name):
+            return os.environ[name]
+        try:
+            with open(f"/run/s6/container_environment/{name}", encoding="utf-8") as f:
+                if (v := f.read().strip()):
+                    return v
+        except OSError:
+            pass
+    return ""
+
+
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with open("/data/options.json", encoding="utf-8") as f:
         code = json.load(f).get("code", "")
@@ -143,7 +160,12 @@ def main():
         log.error("Kein gültiger Verbindungscode. In HOMEBASE unter Haushalt → Zuhause erzeugen und hier eintragen.")
         time.sleep(300)
         return
-    conn = Connector(cfg, os.environ["SUPERVISOR_TOKEN"])
+    token = supervisor_token()
+    if not token:
+        log.error("Kein Zugang zu Home Assistant (SUPERVISOR_TOKEN fehlt). Bitte das Add-on neu installieren.")
+        time.sleep(300)
+        return
+    conn = Connector(cfg, token)
     log.info("HOMEBASE Connector startet (%s)", cfg["url"])
     last_full = last_states = 0.0
     backoff = 2.0
