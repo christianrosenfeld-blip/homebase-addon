@@ -33,7 +33,7 @@ ENTITY_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
     "{%- set ids = (states.light | map(attribute='entity_id') | list)"
     " + (states.switch | map(attribute='entity_id')"
-    " | reject('in', integration_entities('roborock') + integration_entities('home_connect')) | list)"
+    " | reject('in', integration_entities('roborock') + integration_entities('home_connect') + integration_entities('hue')) | list)"
     " + (states.scene | map(attribute='entity_id') | list)"
     " + (states.vacuum | map(attribute='entity_id') | list)"
     " + (states.climate | map(attribute='entity_id') | list)"
