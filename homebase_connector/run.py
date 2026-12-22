@@ -27,13 +27,13 @@ SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "bina
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
               "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action")
 
-# Technische Schalter von Saugern und Waschmaschine (Kindersicherung usw.) bleiben weg.
+# Technische Schalter bleiben weg: Sauger, Waschmaschine, Hue-Automationen, FRITZ!Box (Internetzugang, WLAN).
 # Lichter, Schalter, Szenen, Sauger, Heizung, Fenster-/Türsensoren + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
 ENTITY_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
     "{%- set ids = (states.light | map(attribute='entity_id') | list)"
     " + (states.switch | map(attribute='entity_id')"
-    " | reject('in', integration_entities('roborock') + integration_entities('home_connect') + integration_entities('hue')) | list)"
+    " | reject('in', integration_entities('roborock') + integration_entities('home_connect') + integration_entities('hue') + integration_entities('fritz')) | list)"
     " + (states.scene | map(attribute='entity_id') | list)"
     " + (states.vacuum | map(attribute='entity_id') | list)"
     " + (states.climate | map(attribute='entity_id') | list)"
