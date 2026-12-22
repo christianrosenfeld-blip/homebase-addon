@@ -76,6 +76,29 @@ def slim(st: dict) -> dict:
     }
 
 
+def people(states: list) -> dict[str, dict]:
+    """Personen aus Home Assistant, nur mit „zuhause“ oder „nicht zuhause“ laut Router (WLAN).
+
+    Übertragen werden nur Personen, denen ein Router-Tracker zugeordnet ist (Einstellungen → Personen).
+    Standort, Zonen, IP- und MAC-Adresse bleiben in Home Assistant.
+    """
+    router = {s["entity_id"]: s.get("state") for s in states
+              if str(s.get("entity_id", "")).startswith("device_tracker.")
+              and (s.get("attributes") or {}).get("source_type") == "router"}
+    out = {}
+    for s in states:
+        if not str(s.get("entity_id", "")).startswith("person."):
+            continue
+        a = s.get("attributes") or {}
+        mine = [router[t] for t in a.get("device_trackers") or [] if t in router]
+        if not mine:
+            continue
+        state = "home" if "home" in mine else "not_home" if "not_home" in mine else "unknown"
+        out[s["entity_id"]] = {"entity_id": s["entity_id"], "name": str(a.get("friendly_name") or s["entity_id"])[:120],
+                               "state": state, "attributes": {}, "area": ""}
+    return out
+
+
 def valid_command(c: dict) -> bool:
     """Zweite Sicherung neben der Datenbank: nur erlaubte Aktionen und Daten."""
     dom = str(c.get("entity_id", "")).split(".")[0]
@@ -109,8 +132,9 @@ class Connector:
         self.areas = {e: a for e, a in pairs if e.split(".")[0] in SYNC_DOMAINS}
 
     def current(self) -> dict[str, dict]:
-        out = {}
-        for st in self.ha("GET", "/states") or []:
+        states = self.ha("GET", "/states") or []
+        out = people(states)
+        for st in states:
             if st.get("entity_id") in self.areas:
                 d = slim(st)
                 d["area"] = self.areas[st["entity_id"]]

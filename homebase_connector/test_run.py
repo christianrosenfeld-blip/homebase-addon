@@ -107,6 +107,26 @@ class ConnectorTest(unittest.TestCase):
             os.environ.pop("HASSIO_TOKEN", None)
             os.environ.pop("SUPERVISOR_TOKEN", None)
 
+    def test_people_only_router_state_without_location(self):
+        def tracker(name, src, state):
+            return {"entity_id": "device_tracker." + name, "state": state, "attributes": {"source_type": src, "ip": "192.168.178.2", "mac": "AA"}}
+
+        def person(name, *trackers):
+            return {"entity_id": "person." + name, "state": "Büro", "attributes": {
+                "friendly_name": name, "latitude": 48.6, "device_trackers": ["device_tracker." + t for t in trackers]}}
+        self.w.states += [
+            tracker("a_wlan", "router", "not_home"), tracker("a_gps", "gps", "home"),
+            tracker("b_wlan", "router", "home"), tracker("c_gps", "gps", "home"), tracker("d_wlan", "router", "unavailable"),
+            person("a", "a_wlan", "a_gps"), person("b", "b_wlan"), person("c", "c_gps"), person("d", "d_wlan"), person("e"),
+        ]
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        sent = {d["entity_id"]: d for d in self.rpcs("connector_sync")[0]["p_devices"]}
+        self.assertEqual({k: v["state"] for k, v in sent.items() if k.startswith("person.")},
+                         {"person.a": "not_home", "person.b": "home", "person.d": "unknown"})
+        self.assertFalse(any(k.startswith("device_tracker.") for k in sent))
+        self.assertEqual(sent["person.a"]["attributes"], {})
+
     def test_slim_keeps_group_members(self):
         st = {"entity_id": "light.flur", "state": "on", "attributes": {
             "friendly_name": "Flur", "is_hue_group": True, "hue_type": "room", "entity_id": ["light.flur_1", "light.flur_2"], "hue_scenes": ["x"]}}
