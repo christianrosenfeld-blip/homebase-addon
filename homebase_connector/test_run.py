@@ -214,5 +214,53 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(pings()), 4)
 
 
+class AlexaWorld:
+    def __init__(self):
+        self.state, self.calls, self.ops = "1", [], []
+        self.lists = [["todo.x_einkaufsliste_silvester", "Einkaufsliste Silvester"], ["todo.x_to_do_liste", "X To-do-Liste"],
+                      ["todo.x_einkaufsliste", "X Einkaufsliste"]]
+
+    def __call__(self, method, url, headers, body=None, timeout=10):
+        self.calls.append((url, body))
+        if url.endswith("/template"):
+            return self.lists
+        if "/states/" in url:
+            return {"state": self.state}
+        if "get_items" in url:
+            return {"service_response": {body["entity_id"]: {"items": [
+                {"uid": "a", "summary": "Milch", "status": "needs_action"}, {"uid": "b", "summary": "Brot", "status": "completed"}]}}}
+        if url.endswith("connector_alexa"):
+            return self.ops
+        return None
+
+
+class AlexaTest(unittest.TestCase):
+    def setUp(self):
+        self.w = AlexaWorld()
+        self.a = run.AlexaList(run.Connector(run.decode_code(code()), "ha", self.w))
+
+    def test_reads_shopping_list_and_applies_changes(self):
+        self.w.ops = [{"op": "add", "name": "Eier"}, {"op": "update", "uid": "a", "done": True},
+                      {"op": "update", "uid": "a", "name": "2 Milch"}, {"op": "remove", "uid": "b"}]
+        self.assertEqual(self.a.round(0), 2)
+        sent = next(b for u, b in self.w.calls if u.endswith("connector_alexa"))
+        self.assertEqual(sent["p_items"], [{"uid": "a", "name": "Milch", "done": False}, {"uid": "b", "name": "Brot", "done": True}])
+        e = {"entity_id": "todo.x_einkaufsliste"}
+        self.assertEqual([(u.rsplit("/", 1)[1], b) for u, b in self.w.calls[-4:]], [
+            ("add_item", {**e, "item": "Eier"}), ("update_item", {**e, "item": "a", "status": "completed"}),
+            ("update_item", {**e, "item": "a", "rename": "2 Milch"}), ("remove_item", {**e, "item": "b"})])
+
+    def test_no_sync_while_list_unavailable_or_missing(self):
+        self.w.state = "unavailable"
+        self.a.round(0)
+        self.w.lists = []
+        self.assertEqual(self.a.round(100), 60)
+        self.assertFalse([u for u, _ in self.w.calls if u.endswith("connector_alexa")])
+
+    def test_configured_list_wins(self):
+        self.a.wanted = "todo.x_einkaufsliste_silvester"
+        self.assertEqual(self.a.find(), "todo.x_einkaufsliste_silvester")
+
+
 if __name__ == "__main__":
     unittest.main()

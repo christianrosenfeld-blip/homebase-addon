@@ -2,7 +2,7 @@
 
 Nur ausgehende Verbindungen:
   - zu Home Assistant über den Supervisor-Proxy (SUPERVISOR_TOKEN, nichts konfigurieren)
-  - zu HOMEBASE (Supabase) über drei RPC-Funktionen, angemeldet mit einem Connector-Token
+  - zu HOMEBASE (Supabase) über RPC-Funktionen, angemeldet mit einem Connector-Token
 
 Ausschließlich Python-Standardbibliothek.
 """
@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -53,6 +54,14 @@ ROBOT_TEMPLATE = (
     "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_attr(e, 'name_by_user') or device_attr(e, 'name') or '']] -%}"
     "{%- endfor -%}{{ ns.out | to_json }}"
 )
+# Einkaufsliste der Integration „Alexa Devices“: [Entität, Name]
+ALEXA_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for e in integration_entities('alexa_devices') | select('match', '^todo\\\\.') -%}"
+    "{%- set ns.out = ns.out + [[e, state_attr(e, 'friendly_name') or '']] -%}"
+    "{%- endfor -%}{{ ns.out | to_json }}"
+)
+SHOPPING = re.compile(r"(einkaufsliste|shopping[ _]list)$", re.I)
 # Restlaufzeiten erkennt man nur am Namen (deutsch oder englisch, je nach Sprache von Home Assistant)
 LEFT = re.compile(r"verbleib|_left|\bleft\b|remaining")
 PARTS = (
@@ -250,6 +259,76 @@ class Connector:
         return len(cmds)
 
 
+class AlexaList:
+    """Gleicht die gemeinsame HOMEBASE-Einkaufsliste mit der Alexa-Einkaufsliste ab.
+
+    Läuft in einem eigenen Thread, damit langsame Antworten von Amazon Licht und Co. nie aufhalten.
+    Was sich ändert, entscheidet die Datenbank (connector_alexa); hier wird nur gelesen und ausgeführt.
+    """
+
+    def __init__(self, conn: Connector, entity: str = ""):
+        self.conn, self.wanted, self.entity = conn, entity.strip(), ""
+        self.next_lookup = 0.0
+
+    def find(self) -> str:
+        rendered = self.conn.ha("POST", "/template", {"template": ALEXA_TEMPLATE})
+        rows = json.loads(rendered) if isinstance(rendered, str) else rendered or []
+        if self.wanted:
+            return next((e for e, _ in rows if e == self.wanted), "")
+        hits = [e for e, name in rows if SHOPPING.search(e) or SHOPPING.search(name.strip())]
+        return min(hits, key=lambda e: (len(e), e), default="")
+
+    def items(self) -> list[dict] | None:
+        """Einträge der Alexa-Liste, oder None, wenn sie gerade nicht verlässlich lesbar ist."""
+        state = str((self.conn.ha("GET", f"/states/{self.entity}") or {}).get("state", ""))
+        if not state.isdigit():
+            return None
+        r = self.conn.ha("POST", "/services/todo/get_items?return_response", {"entity_id": self.entity})
+        rows = ((r or {}).get("service_response") or {}).get(self.entity, {}).get("items")
+        if not isinstance(rows, list):
+            return None
+        return [{"uid": i["uid"], "name": i["summary"], "done": i.get("status") == "completed"}
+                for i in rows if i.get("uid") and i.get("summary")]
+
+    def apply(self, op: dict):
+        def call(service, body):
+            self.conn.ha("POST", f"/services/todo/{service}", {"entity_id": self.entity, **body})
+        if op.get("op") == "add":
+            call("add_item", {"item": op["name"]})
+        elif op.get("op") == "remove":
+            call("remove_item", {"item": op["uid"]})
+        elif op.get("op") == "update":
+            call("update_item", {"item": op["uid"], **({"rename": op["name"]} if "name" in op else {}),
+                                 **({"status": "completed" if op["done"] else "needs_action"} if "done" in op else {})})
+
+    def round(self, now: float) -> float:
+        """Ein Abgleich. Gibt zurück, nach wie vielen Sekunden der nächste folgt."""
+        if now >= self.next_lookup:
+            found = self.find()
+            if found != self.entity:
+                log.info("Alexa-Einkaufsliste: %s", found or "nicht mehr gefunden")
+            self.entity, self.next_lookup = found, now + 60
+        if not self.entity:
+            return 60
+        items = self.items()
+        if items is None:
+            return 30
+        ops = self.conn.rpc("connector_alexa", {"p_token": self.conn.cfg["token"], "p_items": items}) or []
+        for op in ops:
+            self.apply(op)
+        return 2 if ops else 5
+
+    def run(self):
+        while True:
+            try:
+                pause = self.round(time.monotonic())
+            except Exception as err:  # noqa: BLE001 - der Abgleich ist Zusatz und versucht es später erneut
+                # 404 von HOMEBASE: Die Datenbank kennt den Abgleich noch nicht
+                pause = 600 if isinstance(err, urllib.error.HTTPError) and "connector_alexa" in str(err.url) and err.code == 404 else 60
+                log.warning("Alexa-Einkaufsliste: %s, neuer Versuch in %d s", err, pause)
+            time.sleep(pause)
+
+
 def supervisor_token() -> str:
     """Token, den der Supervisor jedem Add-on mitgibt (Umgebung oder s6-Umgebungsdatei)."""
     for name in ("SUPERVISOR_TOKEN", "HASSIO_TOKEN"):
@@ -268,7 +347,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with open("/data/options.json", encoding="utf-8") as f:
-        code = json.load(f).get("code", "")
+        options = json.load(f)
+    code = options.get("code", "")
     try:
         cfg = decode_code(code)
     except Exception:  # noqa: BLE001
@@ -282,6 +362,7 @@ def main():
         return
     conn = Connector(cfg, token)
     log.info("HOMEBASE Connector startet (%s)", cfg["url"])
+    threading.Thread(target=AlexaList(conn, options.get("alexa_list") or "").run, daemon=True).start()
     last_full = last_states = 0.0
     backoff = 2.0
     while True:
