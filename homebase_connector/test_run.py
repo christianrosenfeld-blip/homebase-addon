@@ -18,9 +18,17 @@ class FakeWorld:
         ]
         self.calls = []
         self.commands = []
+        self.robot_rows = []
+        self.notify_fails = False
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, headers, body))
+        if url.endswith("/template") and "roborock') | select" in body["template"]:
+            return json.dumps(self.robot_rows)
+        if url.endswith("/rpc/connector_app"):
+            return "https://app.example"
+        if url.endswith("/api/notify") and self.notify_fails:
+            raise OSError("offline")
         if url.endswith("/template"):
             return [["light.wohnzimmer", "Wohnzimmer"], ["scene.abend", ""], ["lock.haustuer", "Flur"]]
         if url.endswith("/states"):
@@ -147,6 +155,63 @@ class ConnectorTest(unittest.TestCase):
         self.assertTrue(services[0][0].endswith("/services/climate/set_temperature"))
         self.assertEqual(services[0][1], {"entity_id": "climate.bad", "temperature": 21.5})
         self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [2, 3, 4, 5])
+
+    def robot(self):
+        def e(eid, state, name, **a):
+            self.w.robot_rows.append([eid, "Flur", "Robbi Dock" if "dock" in eid else "Robbi"])
+            self.w.states.append({"entity_id": eid, "state": state, "attributes": {"friendly_name": "Robbi " + name, **a}})
+        dur = {"device_class": "duration", "unit_of_measurement": "h"}
+        e("sensor.robbi_verbleibende_zeit_der_hauptburste", "0.4", "Verbleibende Zeit der Hauptbürste", **dur)
+        e("sensor.robbi_verbleibende_filterzeit", "80", "Verbleibende Filterzeit", **dur)
+        e("sensor.robbi_verbleibende_sensorzeit", "9", "Verbleibende Sensorzeit", **dur)
+        e("sensor.robbi_side_brush_time_left", "9", "Side brush time left", **dur)
+        e("sensor.robbi_dock_burstenwartung_verbleibend", "9", "Bürstenwartung verbleibend", **dur)
+        e("sensor.robbi_dock_schmutzfanger_verbleibend", "9", "Schmutzfänger verbleibend", **dur)
+        e("sensor.robbi_gesamtreinigungszeit", "99", "Gesamtreinigungszeit", **dur)
+        e("sensor.robbi_dock_trocknen", "1", "Verbleibende Zeit zum Trocknen des Mopps", **dur)
+        e("sensor.robbi_staubsauger_fehler", "none", "Staubsauger-Fehler", device_class="enum", options=["none", "main_brush_jammed"])
+        e("sensor.robbi_dock_fehler", "ok", "Dock-Fehler", device_class="enum", options=["ok", "water_empty"])
+        e("sensor.robbi_status", "charging", "Status", device_class="enum", options=["charging", "cleaning"])
+        e("binary_sensor.robbi_wasserknappheit", "off", "Wasserknappheit", device_class="problem")
+        e("binary_sensor.robbi_reinigen", "off", "Reinigen", device_class="running")
+
+    def test_robot_maintenance_sensors(self):
+        self.robot()
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        got = {d["entity_id"].split("robbi_")[1]: d["attributes"]["maint"] for d in self.rpcs("connector_sync")[0]["p_devices"] if "robbi" in d["entity_id"]}
+        self.assertEqual(got, {
+            "verbleibende_zeit_der_hauptburste": "main_brush", "verbleibende_filterzeit": "filter", "verbleibende_sensorzeit": "sensor",
+            "side_brush_time_left": "side_brush", "dock_burstenwartung_verbleibend": "dock_brush", "dock_schmutzfanger_verbleibend": "strainer",
+            "staubsauger_fehler": "vacuum_error", "dock_fehler": "dock_error", "wasserknappheit": "problem"})
+        d = next(d for d in self.rpcs("connector_sync")[0]["p_devices"] if "dock_fehler" in d["entity_id"])
+        self.assertEqual(d["attributes"], {"maint": "dock_error", "robot": "Robbi"})
+
+    def test_maintenance_ping(self):
+        pings = lambda: [h for m, u, h, b in self.w.calls if u == "https://app.example/api/notify"]
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        self.c.check_maintenance(0)
+        self.assertEqual(pings(), [])  # ohne Saugroboter keine Anfrage
+        self.robot()
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+        self.c.check_maintenance(0)
+        self.c.check_maintenance(10)
+        self.assertEqual(len(pings()), 1)
+        self.assertEqual(pings()[0], {"Authorization": "Bearer hbc_" + "a" * 64})
+        next(s for s in self.w.states if "staubsauger_fehler" in s["entity_id"])["state"] = "main_brush_jammed"
+        self.c.sync(full=False)
+        self.w.notify_fails = True
+        self.c.check_maintenance(20)   # Fehler stört nicht ...
+        self.w.notify_fails = False
+        self.c.check_maintenance(30)   # ... und wird nicht sofort wiederholt
+        self.assertEqual(len(pings()), 2)
+        self.c.check_maintenance(700)
+        self.c.check_maintenance(800)
+        self.assertEqual(len(pings()), 3)
+        self.c.check_maintenance(5000)
+        self.assertEqual(len(pings()), 4)
 
 
 if __name__ == "__main__":

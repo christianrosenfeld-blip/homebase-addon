@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -43,6 +44,45 @@ ENTITY_TEMPLATE = (
     "{%- for e in ids | unique -%}{%- set ns.out = ns.out + [[e, area_name(e) or '']] -%}{%- endfor -%}"
     "{{ ns.out | to_json }}"
 )
+
+
+# Wartungssensoren der Saugroboter (Integration „roborock“): [Entität, Raum, Gerätename]
+ROBOT_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for e in integration_entities('roborock') | select('match', '^(sensor|binary_sensor)\\\\.') -%}"
+    "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_attr(e, 'name_by_user') or device_attr(e, 'name') or '']] -%}"
+    "{%- endfor -%}{{ ns.out | to_json }}"
+)
+# Restlaufzeiten erkennt man nur am Namen (deutsch oder englisch, je nach Sprache von Home Assistant)
+LEFT = re.compile(r"verbleib|_left|\bleft\b|remaining")
+PARTS = (
+    ("dock_brush", r"burstenwartung|maintenance.brush|cleaning.brush"),
+    ("main_brush", r"hauptburste|main.brush"),
+    ("side_brush", r"seitenburste|side.brush"),
+    ("strainer", r"schmutzfanger|strainer"),
+    ("mop", r"lebensdauer.*mop|mop.life"),
+    ("filter", r"filter"),
+    ("sensor", r"sensor"),
+)
+
+
+def maintenance_kind(st: dict) -> str | None:
+    """Welche Wartung ein Roborock-Sensor beschreibt, oder None (dann wird er nicht übertragen)."""
+    a = st.get("attributes") or {}
+    domain, _, slug = str(st.get("entity_id", "")).partition(".")
+    if domain == "binary_sensor":
+        return "problem" if a.get("device_class") == "problem" else None
+    options = a.get("options") or []
+    if "main_brush_jammed" in options:
+        return "vacuum_error"
+    if "water_empty" in options and "ok" in options:
+        return "dock_error"
+    if a.get("device_class") != "duration":
+        return None
+    text = slug + " " + str(a.get("friendly_name", "")).lower().translate(str.maketrans("äöü", "aou"))
+    if not LEFT.search(text):
+        return None
+    return next((kind for kind, pattern in PARTS if re.search(pattern, text)), None)
 
 
 def decode_code(code: str) -> dict:
@@ -121,6 +161,9 @@ class Connector:
         self.cfg, self.ha_token, self.http = cfg, ha_token, http_fn
         self.areas: dict[str, str] = {}
         self.sent: dict[str, dict] = {}
+        self.robots: dict[str, tuple[str, str]] = {}
+        self.maint_seen: dict[str, str] | None = None
+        self.maint_next = 0.0
 
     # --- Home Assistant
     def ha(self, method: str, path: str, body=None):
@@ -130,6 +173,12 @@ class Connector:
         rendered = self.ha("POST", "/template", {"template": ENTITY_TEMPLATE})
         pairs = json.loads(rendered) if isinstance(rendered, str) else rendered
         self.areas = {e: a for e, a in pairs if e.split(".")[0] in SYNC_DOMAINS}
+        try:
+            rendered = self.ha("POST", "/template", {"template": ROBOT_TEMPLATE})
+            rows = json.loads(rendered) if isinstance(rendered, str) else rendered
+            self.robots = {e: (a, re.sub(r"\s+dock$", "", n, flags=re.I)) for e, a, n in rows or []}
+        except Exception as err:  # noqa: BLE001 - Wartung ist Zusatz, Licht und Co. laufen weiter
+            log.warning("Wartungssensoren nicht lesbar: %s", err)
 
     def current(self) -> dict[str, dict]:
         states = self.ha("GET", "/states") or []
@@ -138,6 +187,13 @@ class Connector:
             if st.get("entity_id") in self.areas:
                 d = slim(st)
                 d["area"] = self.areas[st["entity_id"]]
+                out[d["entity_id"]] = d
+            elif st.get("entity_id") in self.robots and (kind := maintenance_kind(st)):
+                area, robot = self.robots[st["entity_id"]]
+                d = slim(st)
+                unit = (st.get("attributes") or {}).get("unit_of_measurement")
+                d["attributes"] = {"maint": kind, "robot": robot[:60], **({"unit_of_measurement": unit} if unit else {})}
+                d["area"] = area
                 out[d["entity_id"]] = d
         return out
 
@@ -155,6 +211,28 @@ class Connector:
             self.rpc("connector_sync", {"p_token": self.cfg["token"], "p_devices": changed, "p_full": full})
             self.sent = now if full else {**self.sent, **{d["entity_id"]: d for d in changed}}
         return len(changed)
+
+    def check_maintenance(self, now: float):
+        """HOMEBASE bitten, den Wartungsbedarf zu prüfen: sofort bei neuen Störungen, sonst stündlich.
+
+        Darf den Abgleich nie stören; bei Fehlern neuer Versuch nach 10 Minuten.
+        """
+        maint = {e: d for e, d in self.sent.items() if d["attributes"].get("maint")}
+        if not maint:
+            return
+        # Restlaufzeiten ändern sich ständig, dafür reicht der stündliche Blick
+        seen = {e: d["state"] for e, d in maint.items() if d["attributes"]["maint"] in ("problem", "vacuum_error", "dock_error")}
+        if now < self.maint_next and (seen == self.maint_seen or self.maint_seen is None):
+            return
+        try:
+            app = self.rpc("connector_app", {"p_token": self.cfg["token"]})
+            if not str(app).startswith("https://"):
+                raise ValueError("Adresse der App fehlt")
+            self.http("POST", f"{app}/api/notify", {"Authorization": f"Bearer {self.cfg['token']}"}, {"type": "maintenance"})
+            self.maint_seen, self.maint_next = seen, now + 3600
+        except Exception as err:  # noqa: BLE001
+            log.warning("Wartungsprüfung nicht möglich: %s, neuer Versuch in 10 Minuten", err)
+            self.maint_seen, self.maint_next = None, now + 600
 
     def pull(self) -> int:
         cmds = self.rpc("connector_pull", {"p_token": self.cfg["token"]}) or []
@@ -221,6 +299,7 @@ def main():
                 time.sleep(0.4)
                 conn.sync(full=False)
                 last_states = time.monotonic()
+            conn.check_maintenance(time.monotonic())
             backoff = 2.0
             time.sleep(1)
         except urllib.error.HTTPError as err:
