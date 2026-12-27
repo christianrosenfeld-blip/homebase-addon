@@ -19,10 +19,13 @@ class FakeWorld:
         self.calls = []
         self.commands = []
         self.robot_rows = []
+        self.control_rows = []
         self.notify_fails = False
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, headers, body))
+        if url.endswith("/template") and "'identifiers'" in body["template"]:
+            return json.dumps(self.control_rows)
         if url.endswith("/template") and "roborock') | select" in body["template"]:
             return json.dumps(self.robot_rows)
         if url.endswith("/rpc/connector_app"):
@@ -102,6 +105,77 @@ class ConnectorTest(unittest.TestCase):
         urls = [u for m, u, h, b in self.w.calls if "/services/" in u]
         self.assertEqual([u.split("/services/")[1] for u in urls], ["vacuum/start", "vacuum/return_to_base"])
         self.assertEqual(sorted(b["p_command"] for b in self.rpcs("connector_report")), [3, 4])
+
+    def controls(self):
+        def st(entity, name, state="unknown", **a):
+            return {"entity_id": entity, "state": state, "attributes": {"friendly_name": name, **a}}
+        t = "laundry_care_washer_enum_type_"
+        w, o = ("BOSCH-123", "home_connect"), ("OFEN-9", "home_connect")
+        rows = [
+            (st("vacuum.robbi", "Robbi", "docked", fan_speed="balanced", fan_speed_list=["quiet", "balanced", "max"]), "devR", "duid1", "roborock"),
+            (st("select.robbi_wisch_intensitat", "Robbi Wisch-Intensität", "low", options=["off", "low"]), "devR", "duid1", "roborock"),
+            (st("switch.robbi_dock_staubentleerung", "Robbi Dock Staubentleerung", "off"), "devD", "duid1_dock", "roborock"),
+            (st("switch.robbi_dock_kindersicherung", "Robbi Dock Kindersicherung", "off"), "devD", "duid1_dock", "roborock"),
+            (st("select.wm_ausgewahltes_programm", "Waschmaschine Ausgewähltes Programm", options=["laundry_care_washer_program_cotton"]), "devW", *w),
+            (st("select.wm_aktives_programm", "Waschmaschine Aktives Programm", options=["laundry_care_washer_program_cotton"]), "devW", *w),
+            (st("select.wm_temperatur", "Waschmaschine Temperatur", options=[t + "temperature_g_c_40"]), "devW", *w),
+            (st("number.wm_beenden_in_relativ", "Waschmaschine Beenden in relativ", "8000", min=8000, max=86400, step=60, mode="auto"), "devW", *w),
+            (st("switch.wm_wasser", "Waschmaschine Wasser +", "off"), "devW", *w),
+            (st("button.wm_stop", "Washer Stop program"), "devW", *w),
+            (st("select.ofen_ausgewahltes_programm", "Ofen Ausgewähltes Programm", options=["cooking_oven_program_heating_mode_hot_air"]), "devO", *o),
+            (st("button.ofen_programm_stoppen", "Ofen Programm stoppen"), "devO", *o),
+        ]
+        self.w.states += [r[0] for r in rows]
+        self.w.control_rows = [[r[0]["entity_id"], "Bad", *r[1:]] for r in rows]
+        self.c.refresh_entities()
+        self.c.areas["vacuum.robbi"] = "Flur"
+        self.c.sync(full=True)
+        return {d["entity_id"]: d for d in self.rpcs("connector_sync")[-1]["p_devices"]}
+
+    def test_controls_of_robot_and_washer(self):
+        sent = self.controls()
+        self.assertEqual({e: d["attributes"]["ctl"] for e, d in sent.items() if "ctl" in d["attributes"]}, {
+            "select.robbi_wisch_intensitat": "mop_intensity", "switch.robbi_dock_staubentleerung": "empty",
+            "select.wm_ausgewahltes_programm": "program", "select.wm_temperatur": "temperature",
+            "number.wm_beenden_in_relativ": "finish", "switch.wm_wasser": "water_plus", "button.wm_stop": "stop"})
+        # Station und Roboter gehören zusammen; Seriennummern bleiben zuhause
+        self.assertEqual(sent["vacuum.robbi"]["attributes"]["dev"], sent["switch.robbi_dock_staubentleerung"]["attributes"]["dev"])
+        self.assertNotIn("BOSCH-123", json.dumps(sent))
+        self.assertNotIn("devW", json.dumps(sent))
+
+    def test_control_commands_only_reported_values(self):
+        self.controls()
+        w = "select.wm_ausgewahltes_programm"
+        cmds = [
+            ("vacuum.robbi", "set_fan_speed", {"fan_speed": "max"}), ("vacuum.robbi", "set_fan_speed", {"fan_speed": "turbo"}),
+            ("vacuum.robbi", "pause", {}), (w, "select_option", {"option": "laundry_care_washer_program_cotton"}),
+            (w, "select_option", {"option": "anderes"}), (w, "start_program", {"finish_in": 9000}), (w, "start_program", {"finish_in": 5}),
+            ("select.wm_temperatur", "start_program", {}), ("button.wm_stop", "press", {}), ("button.ofen_programm_stoppen", "press", {}),
+            (w, "select_option", {}),
+        ]
+        self.w.commands = [{"id": i, "entity_id": e, "domain": e.split(".")[0], "action": a, "data": d} for i, (e, a, d) in enumerate(cmds)]
+        self.c.pull()
+        calls = [(u.split("/services/")[1], b) for m, u, h, b in self.w.calls if "/services/" in u]
+        self.assertEqual([c[0] for c in calls], ["vacuum/set_fan_speed", "vacuum/pause", "select/select_option",
+                                                 "home_connect/start_selected_program", "button/press"])
+        self.assertEqual(calls[3][1], {"device_id": "devW", "b_s_h_common_option_finish_in_relative": 9000})
+        self.assertEqual([b["p_command"] for b in self.rpcs("connector_report")], [1, 4, 6, 7, 9, 10])
+
+    def test_slow_commands_are_queued(self):
+        import queue
+        self.controls()
+        self.c.slow = queue.Queue()
+        self.w.commands = [{"id": 1, "entity_id": "vacuum.robbi", "domain": "vacuum", "action": "pause", "data": {}},
+                           {"id": 2, "entity_id": "light.wohnzimmer", "domain": "light", "action": "turn_on", "data": {}}]
+        self.c.pull()
+        self.assertEqual([u.split("/services/")[1] for m, u, h, b in self.w.calls if "/services/" in u], ["light/turn_on"])
+        self.assertEqual(self.c.slow.get_nowait()["id"], 1)
+
+    def test_error_text_uses_home_assistant_message(self):
+        import io
+        import urllib.error
+        err = urllib.error.HTTPError("http://x", 500, "Server Error", {}, io.BytesIO(b'{"message": "Program not startable"}'))
+        self.assertEqual(run.error_text(err), "Program not startable")
 
     def test_supervisor_token_from_env(self):
         import os

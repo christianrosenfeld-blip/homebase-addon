@@ -7,9 +7,11 @@ Nur ausgehende Verbindungen:
 Ausschließlich Python-Standardbibliothek.
 """
 import base64
+import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import sys
@@ -22,12 +24,14 @@ log = logging.getLogger("homebase")
 
 HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "turn_off", "toggle"}, "scene": {"turn_on"},
-           "vacuum": {"turn_on", "turn_off"}, "climate": {"set_temperature"}}
+           "vacuum": {"turn_on", "turn_off", "pause", "locate", "set_fan_speed"}, "climate": {"set_temperature"},
+           "select": {"select_option", "start_program"}, "button": {"press"}}
 # Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
 SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base"}
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
-              "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action")
+              "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action",
+              "fan_speed", "fan_speed_list")
 
 # Technische Schalter bleiben weg: Sauger, Waschmaschine, Hue-Automationen, FRITZ!Box (Internetzugang, WLAN).
 # Lichter, Schalter, Szenen, Sauger, Heizung, Fenster-/Türsensoren + Sensoren von Home Connect (Waschmaschine), jeweils mit Raum
@@ -53,6 +57,48 @@ ROBOT_TEMPLATE = (
     "{%- for e in integration_entities('roborock') | select('match', '^(sensor|binary_sensor)\\\\.') -%}"
     "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_attr(e, 'name_by_user') or device_attr(e, 'name') or '']] -%}"
     "{%- endfor -%}{{ ns.out | to_json }}"
+)
+# Bedienelemente von Saugrobotern und Waschmaschine: [Entität, Raum, Geräte-ID, Gerätekennung, Integration]
+CONTROL_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for i in ['roborock', 'home_connect'] -%}{%- for e in integration_entities(i) -%}"
+    "{%- set ident = (device_attr(e, 'identifiers') or []) | map('last') | map('string') | sort | first | default('') -%}"
+    "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_id(e) or '', ident, i]] -%}"
+    "{%- endfor -%}{%- endfor -%}{{ ns.out | to_json }}"
+)
+# Bedienelemente erkennt man am Namensende (deutsch oder englisch), Auswahlen der Waschmaschine an ihren Werten
+CONTROLS = {
+    ("roborock", "select"): (
+        ("mop_intensity", r"wisch intensitat|mop intensity"), ("mop_mode", r"wisch modus|mop mode"),
+        ("cleaning_mode", r"reinigungsmodus|cleaning mode"), ("water_flow", r"wasserdurchfluss|water flow"),
+        ("route", r"reinigungsroute|cleaning route"), ("cycles", r"reinigungszyklen|cleaning cycles"),
+        ("dust_mode", r"entleerungsmodus|empty mode"),
+    ),
+    ("roborock", "switch"): (
+        ("empty", r"staubentleerung|dust emptying"), ("mop_wash", r"moppwasche|mop washing"),
+        ("mop_dry", r"mopptrocknung|mop drying"),
+    ),
+    ("roborock", "button"): (
+        ("empty", r"staubbehalter entleeren|empty dustbin"), ("dock_fix", r"ladestation fehler beheben|resolve dock error"),
+    ),
+    ("home_connect", "select"): (("program", r"ausgewahltes programm|selected program"),),
+    ("home_connect", "number"): (("finish", r"beenden in relativ|finish in relative"),),
+    ("home_connect", "switch"): (
+        ("prewash", r"vorwasche|prewash|pre wash"), ("less_ironing", r"bugelleicht|less ironing"),
+        ("water_plus", r"wasser|water plus"), ("rinse_hold", r"spulstopp|rinse hold"), ("soak", r"einweichen|soak(ing)?"),
+        ("silent", r"stiller modus|silent mode"), ("mini_load", r"miniladung|mini load"),
+        ("speed_plus", r"vario speed( plus)?"), ("intensive_plus", r"intensiv|intensive plus"),
+        ("idos1", r"i dos 1 (aktiv|active)"), ("idos2", r"i dos 2 (aktiv|active)"),
+    ),
+    ("home_connect", "button"): (
+        ("pause", r"programm pausieren|pause program"), ("resume", r"programm fortsetzen|resume program"),
+        ("stop", r"programm stoppen|stop program"),
+    ),
+}
+WASHER_OPTIONS = (
+    ("temperature", "laundry_care_washer_enum_type_temperature_"), ("spin", "laundry_care_washer_enum_type_spin_speed_"),
+    ("rinse_plus", "laundry_care_washer_enum_type_rinse_plus_"), ("stains", "laundry_care_washer_enum_type_stains_"),
+    ("vario", "laundry_care_common_enum_type_vario_perfect_"),
 )
 # Einkaufsliste der Integration „Alexa Devices“: [Entität, Name]
 ALEXA_TEMPLATE = (
@@ -92,6 +138,41 @@ def maintenance_kind(st: dict) -> str | None:
     if not LEFT.search(text):
         return None
     return next((kind for kind, pattern in PARTS if re.search(pattern, text)), None)
+
+
+def control_kind(st: dict, integration: str) -> str | None:
+    """Welches Bedienelement eine Entität ist, oder None (dann wird sie nicht übertragen)."""
+    a = st.get("attributes") or {}
+    domain, _, slug = str(st.get("entity_id", "")).partition(".")
+    options = [str(o) for o in a.get("options") or []]
+    if integration == "home_connect" and domain == "select":
+        for kind, prefix in WASHER_OPTIONS:
+            if any(o.startswith(prefix) for o in options):
+                return kind
+        # Nur Wäsche: Backofen, Kaffeemaschine und andere Geräte startet HOMEBASE nicht
+        if not options or not all(re.match(r"laundry_care_\w*program_", o) for o in options):
+            return None
+
+    def plain(text):
+        text = text.lower().translate(str.maketrans("äöü", "aou"))
+        return re.sub(r"[^a-z0-9]+", " ", text).strip()
+    texts = plain(str(a.get("friendly_name", ""))), re.sub(r" \d+$", "", plain(slug))
+    for kind, pattern in CONTROLS.get((integration, domain), ()):
+        if any(re.search(rf"(^| )({pattern})$", t) for t in texts):
+            return kind
+    return None
+
+
+def error_text(err: Exception) -> str:
+    """Grund eines Fehlers; Home Assistant nennt ihn im Antworttext."""
+    if isinstance(err, urllib.error.HTTPError):
+        try:
+            message = json.loads(err.read()).get("message")
+            if message:
+                return str(message)
+        except Exception:  # noqa: BLE001 - dann eben nur der Statuscode
+            pass
+    return str(err)
 
 
 def decode_code(code: str) -> dict:
@@ -155,7 +236,13 @@ def valid_command(c: dict) -> bool:
         return False
     data = c.get("data") or {}
     if data == {}:
-        return dom != "climate"
+        return dom != "climate" and c["action"] not in ("select_option", "set_fan_speed")
+    if c["action"] in ("select_option", "set_fan_speed"):
+        key = "option" if c["action"] == "select_option" else "fan_speed"
+        return set(data) == {key} and isinstance(data[key], str) and 1 <= len(data[key]) <= 120
+    if c["action"] == "start_program":
+        v = data.get("finish_in") if set(data) == {"finish_in"} else None
+        return isinstance(v, int) and not isinstance(v, bool) and 60 <= v <= 86400
     if dom == "climate":
         v = data.get("temperature") if set(data) == {"temperature"} else None
         return isinstance(v, (int, float)) and not isinstance(v, bool) and 5 <= v <= 30
@@ -171,12 +258,16 @@ class Connector:
         self.areas: dict[str, str] = {}
         self.sent: dict[str, dict] = {}
         self.robots: dict[str, tuple[str, str]] = {}
+        # Entität → (Raum, Geräte-ID in Home Assistant, anonyme Gerätekennung, Integration)
+        self.controls: dict[str, tuple[str, str, str, str]] = {}
+        # Langsame Befehle (Cloud von Roborock und Bosch) laufen getrennt, damit Licht nie wartet
+        self.slow: queue.Queue | None = None
         self.maint_seen: dict[str, str] | None = None
         self.maint_next = 0.0
 
     # --- Home Assistant
-    def ha(self, method: str, path: str, body=None):
-        return self.http(method, HA_API + path, {"Authorization": f"Bearer {self.ha_token}"}, body)
+    def ha(self, method: str, path: str, body=None, timeout: float = 10):
+        return self.http(method, HA_API + path, {"Authorization": f"Bearer {self.ha_token}"}, body, timeout)
 
     def refresh_entities(self):
         rendered = self.ha("POST", "/template", {"template": ENTITY_TEMPLATE})
@@ -188,20 +279,46 @@ class Connector:
             self.robots = {e: (a, re.sub(r"\s+dock$", "", n, flags=re.I)) for e, a, n in rows or []}
         except Exception as err:  # noqa: BLE001 - Wartung ist Zusatz, Licht und Co. laufen weiter
             log.warning("Wartungssensoren nicht lesbar: %s", err)
+        try:
+            rendered = self.ha("POST", "/template", {"template": CONTROL_TEMPLATE})
+            rows = json.loads(rendered) if isinstance(rendered, str) else rendered
+            self.controls = {
+                # Die Kennung enthält die Seriennummer, deshalb wird nur ein Hash übertragen. Station und Roboter gehören zusammen.
+                e: (a, dev, hashlib.sha256(f"{i}:{re.sub(r'_dock$', '', ident)}".encode()).hexdigest()[:12] if ident else "", i)
+                for e, a, dev, ident, i in rows or []}
+        except Exception as err:  # noqa: BLE001
+            log.warning("Bedienelemente nicht lesbar: %s", err)
 
     def current(self) -> dict[str, dict]:
         states = self.ha("GET", "/states") or []
         out = people(states)
+        kinds = {st["entity_id"]: k for st in states if (c := self.controls.get(st.get("entity_id"))) and c[2]
+                 and (k := control_kind(st, c[3]))}
+        # Bei Home Connect nur Geräte mit Waschprogrammen
+        washers = {self.controls[e][2] for e, k in kinds.items() if k == "program"}
         for st in states:
             if st.get("entity_id") in self.areas:
                 d = slim(st)
                 d["area"] = self.areas[st["entity_id"]]
+                if (c := self.controls.get(st["entity_id"])) and c[2]:
+                    d["attributes"]["dev"] = c[2]
                 out[d["entity_id"]] = d
             elif st.get("entity_id") in self.robots and (kind := maintenance_kind(st)):
                 area, robot = self.robots[st["entity_id"]]
                 d = slim(st)
                 unit = (st.get("attributes") or {}).get("unit_of_measurement")
                 d["attributes"] = {"maint": kind, "robot": robot[:60], **({"unit_of_measurement": unit} if unit else {})}
+                d["area"] = area
+                out[d["entity_id"]] = d
+            elif kind := kinds.get(st.get("entity_id")):
+                area, _, dev, integration = self.controls[st["entity_id"]]
+                if integration == "home_connect" and dev not in washers:
+                    continue
+                a = st.get("attributes") or {}
+                d = slim(st)
+                d["attributes"] = {"ctl": kind, "dev": dev, **{k: a[k] for k in ("min", "max", "step") if k in a}}
+                if isinstance(a.get("options"), list):
+                    d["attributes"]["options"] = [str(o)[:120] for o in a["options"]][:100]
                 d["area"] = area
                 out[d["entity_id"]] = d
         return out
@@ -243,19 +360,58 @@ class Connector:
             log.warning("Wartungsprüfung nicht möglich: %s, neuer Versuch in 10 Minuten", err)
             self.maint_seen, self.maint_next = None, now + 600
 
+    def allowed(self, c: dict) -> bool:
+        """Auswahlen, Knöpfe und Programmstart nur bei Geräten und Werten, die Home Assistant selbst gemeldet hat."""
+        if not valid_command(c):
+            return False
+        attrs = (self.sent.get(c["entity_id"]) or {}).get("attributes") or {}
+        data = c.get("data") or {}
+        if c["action"] == "set_fan_speed":
+            return data["fan_speed"] in (attrs.get("fan_speed_list") or [])
+        if c["action"] == "select_option":
+            return "ctl" in attrs and data["option"] in (attrs.get("options") or [])
+        if c["action"] == "start_program":
+            return attrs.get("ctl") == "program" and bool(self.controls.get(c["entity_id"], ("", ""))[1])
+        return c["domain"] != "button" or "ctl" in attrs
+
+    def report(self, c: dict, error: str):
+        self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": error[:300]})
+
+    def execute(self, c: dict, timeout: float = 10):
+        data = c.get("data") or {}
+        try:
+            if c["action"] == "start_program":
+                body = {"device_id": self.controls[c["entity_id"]][1]}
+                if "finish_in" in data:
+                    body["b_s_h_common_option_finish_in_relative"] = data["finish_in"]
+                self.ha("POST", "/services/home_connect/start_selected_program", body, timeout)
+                return
+            service = SERVICE_MAP.get((c["domain"], c["action"]), c["action"])
+            self.ha("POST", f"/services/{c['domain']}/{service}", {"entity_id": c["entity_id"], **data}, timeout)
+        except Exception as err:  # noqa: BLE001
+            text = error_text(err)
+            log.warning("Befehl fehlgeschlagen: %s", text)
+            self.report(c, text)
+
+    def run_slow(self):
+        """Arbeitet langsame Befehle der Reihe nach ab (erst Programm wählen, dann starten)."""
+        while True:
+            c = self.slow.get()
+            try:
+                self.execute(c, timeout=40)
+            except Exception as err:  # noqa: BLE001 - HOMEBASE kurz nicht erreichbar
+                log.warning("Rückmeldung nicht möglich: %s", err)
+
     def pull(self) -> int:
         cmds = self.rpc("connector_pull", {"p_token": self.cfg["token"]}) or []
         for c in cmds:
-            if not valid_command(c):
+            if not self.allowed(c):
                 log.warning("Befehl abgelehnt: %s", c)
-                self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": "nicht erlaubt"})
-                continue
-            try:
-                service = SERVICE_MAP.get((c["domain"], c["action"]), c["action"])
-                self.ha("POST", f"/services/{c['domain']}/{service}", {"entity_id": c["entity_id"], **(c.get("data") or {})})
-            except Exception as err:  # noqa: BLE001
-                log.warning("Befehl fehlgeschlagen: %s", err)
-                self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": str(err)[:300]})
+                self.report(c, "nicht erlaubt")
+            elif self.slow is not None and c["entity_id"] in self.controls:
+                self.slow.put(c)
+            else:
+                self.execute(c)
         return len(cmds)
 
 
@@ -361,6 +517,8 @@ def main():
         time.sleep(300)
         return
     conn = Connector(cfg, token)
+    conn.slow = queue.Queue()
+    threading.Thread(target=conn.run_slow, daemon=True).start()
     log.info("HOMEBASE Connector startet (%s)", cfg["url"])
     threading.Thread(target=AlexaList(conn, options.get("alexa_list") or "").run, daemon=True).start()
     last_full = last_states = 0.0
