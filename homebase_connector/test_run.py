@@ -25,6 +25,7 @@ class FakeWorld:
         self.control_rows = []
         self.speaker_rows = []
         self.tv_rows = []
+        self.timer_rows = []
         self.no_provider = False
         self.notify_fails = False
         self.old_database = False
@@ -36,6 +37,8 @@ class FakeWorld:
             return json.dumps(self.control_rows)
         if url.endswith("/template") and "'webostv'" in body["template"]:
             return json.dumps(self.tv_rows)
+        if url.endswith("/template") and "timer(_" in body["template"]:
+            return json.dumps(self.timer_rows)
         if url.endswith("/template") and "^media_player" in body["template"]:
             return json.dumps(self.speaker_rows)
         if url.endswith("/play_media") and self.no_provider:
@@ -439,6 +442,14 @@ class ConnectorTest(unittest.TestCase):
             ("media_player/turn_on", e), ("media_player/turn_off", e), ("media_player/media_pause", e), ("media_player/volume_set", {**e, "volume_level": 0.14}),
             ("media_player/select_source", {**e, "source": "HDMI 1"}), ("webostv/button", {**e, "button": "UP"})])
         self.assertEqual(len(self.rpcs("connector_report")), len(bad))
+
+    def test_timer(self):
+        self.w.timer_rows = [["sensor.echo_kuche_nachster_timer", "Küche", "Echo Küche"]]
+        self.w.states.append({"entity_id": "sensor.echo_kuche_nachster_timer", "state": "2026-12-27T19:00:00+00:00",
+                              "attributes": {"friendly_name": "Echo Küche Nächster Timer", "device_class": "timestamp"}})
+        self.c.refresh_entities()
+        self.assertEqual(self.c.current()["sensor.echo_kuche_nachster_timer"], {
+            "entity_id": "sensor.echo_kuche_nachster_timer", "name": "Echo Küche", "state": "2026-12-27T19:00:00+00:00", "area": "Küche", "attributes": {"ctl": "timer"}})
 
     def test_music_rejects_bad_commands(self):
         self.speaker()

@@ -117,6 +117,13 @@ MUSIC_TEMPLATE = (
     "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_id(e) or '']] -%}"
     "{%- endfor -%}{{ ns.out | to_json }}"
 )
+# Nächster Timer je Echo: [Entität, Raum, Gerätename]. Wecker und Erinnerungen bleiben in Home Assistant.
+TIMER_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for e in integration_entities('alexa_devices') | select('match', '^sensor\\\\..*timer(_[0-9]+)?$') -%}"
+    "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_attr(e, 'name_by_user') or device_attr(e, 'name') or '']] -%}"
+    "{%- endfor -%}{{ ns.out | to_json }}"
+)
 # Fernseher der Integration „LG webOS TV“: [Entität, Raum]
 TV_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
@@ -352,6 +359,8 @@ class Connector:
         self.controls: dict[str, tuple[str, str, str, str]] = {}
         # Lautsprecher → (Raum, Geräte-ID in Home Assistant)
         self.speakers: dict[str, tuple[str, str]] = {}
+        # Timer → (Raum, Name des Echo)
+        self.timers: dict[str, tuple[str, str]] = {}
         # Fernseher → Raum
         self.tvs: dict[str, str] = {}
         # Langsame Befehle (Cloud von Roborock, Bosch und Amazon) laufen getrennt, damit Licht nie wartet
@@ -400,6 +409,12 @@ class Connector:
         except Exception as err:  # noqa: BLE001
             log.warning("Lautsprecher nicht lesbar: %s", err)
         try:
+            rendered = self.ha("POST", "/template", {"template": TIMER_TEMPLATE})
+            rows = json.loads(rendered) if isinstance(rendered, str) else rendered
+            self.timers = {e: (a, n) for e, a, n in rows or []}
+        except Exception as err:  # noqa: BLE001
+            log.warning("Timer nicht lesbar: %s", err)
+        try:
             rendered = self.ha("POST", "/template", {"template": TV_TEMPLATE})
             rows = json.loads(rendered) if isinstance(rendered, str) else rendered
             self.tvs = {e: a for e, a in rows or []}
@@ -429,6 +444,10 @@ class Connector:
                 out[d["entity_id"]] = d
             elif st.get("entity_id") in self.speakers:
                 out[st["entity_id"]] = music(st, self.speakers[st["entity_id"]][0])
+            elif st.get("entity_id") in self.timers:
+                area, echo = self.timers[st["entity_id"]]
+                d = slim(st)
+                out[d["entity_id"]] = {**d, "name": (echo or d["name"])[:120], "attributes": {"ctl": "timer"}, "area": area}
             elif st.get("entity_id") in self.tvs:
                 out[st["entity_id"]] = television(st, self.tvs[st["entity_id"]])
             elif kind := kinds.get(st.get("entity_id")):
