@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import unittest
+from unittest import mock
 import urllib.error
 
 import run
@@ -26,6 +27,7 @@ class FakeWorld:
         self.no_provider = False
         self.notify_fails = False
         self.old_database = False
+        self.echo = lambda: None
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, headers, body))
@@ -43,6 +45,8 @@ class FakeWorld:
             raise OSError("offline")
         if url.endswith("/template"):
             return [["light.wohnzimmer", "Wohnzimmer"], ["scene.abend", ""], ["lock.haustuer", "Flur"]]
+        if "/states/media_player." in url:
+            return self.echo()
         if url.endswith("/states"):
             return self.states
         if url.endswith("/rpc/connector_wait") and self.old_database:
@@ -358,6 +362,49 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.music_calls([("play_music", {"search": "Jazz"})])[-1], (
             "alexa_devices/send_text_command", {"device_id": "dev1", "text_command": "spiele Jazz auf Apple Music"}))
         self.assertFalse(self.rpcs("connector_report"))
+
+    def song(self, answers, search="den Song Größtes Lied von Bänd & Gast"):
+        """answers: was der Echo nach dem ersten, zweiten, … Startversuch spielt."""
+        self.speaker()
+        self.c.wording = 0
+        starts = lambda: sum(u.endswith(("/play_media", "/send_text_command")) for _, u, _, _ in self.w.calls)
+        def echo():
+            n = starts()
+            title, artist = answers[n - 1] if n else ("Altes Lied", "Wer")
+            return {"state": "playing" if title else "idle", "attributes": {"media_title": title, "media_artist": artist}}
+        self.w.echo = echo
+        with mock.patch.object(run.time, "sleep"):
+            calls = self.music_calls([("play_music", {"search": search})])
+        return [b.get("media_content_id") or b["text_command"] for _, b in calls]
+
+    def test_song_right_at_first(self):
+        self.assertEqual(self.song([("Grösstes Lied (Remastered 2011)", "BÄND")]), ["Größtes Lied von Bänd & Gast"])
+
+    def test_song_retries_with_other_wording(self):
+        self.assertEqual(self.song([("Irgendwas", "Andere"), ("Größtes Lied", "Bänd")]),
+                         ["Größtes Lied von Bänd & Gast", "spiele den Song Größtes Lied von Bänd & Gast auf Apple Music"])
+        self.assertEqual(self.c.wording, 1)
+        self.assertFalse(self.rpcs("connector_report"))
+
+    def test_song_not_found_is_reported(self):
+        # Zweimal derselbe falsche Titel, dann eine Live-Fassung
+        self.assertEqual(len(self.song([("Irgendwas", "Andere"), ("Irgendwas", "Andere"), ("Größtes Lied (Live)", "Bänd")])), 3)
+        self.assertEqual(self.rpcs("connector_report")[-1]["p_error"], "Alexa findet „Größtes Lied von Bänd & Gast“ nicht und spielt „Größtes Lied (Live)“.")
+
+    def test_song_nothing_started(self):
+        self.assertEqual(len(self.song([("", ""), ("", ""), ("", "")])), 3)
+        self.assertEqual(self.rpcs("connector_report")[-1]["p_error"], "Alexa findet „Größtes Lied von Bänd & Gast“ nicht.")
+
+    def test_song_check_ends_when_state_never_changes(self):
+        self.assertEqual(len(self.song([("Altes Lied", "Wer")])), 1)
+
+    def test_is_song(self):
+        for wanted, title, credit, ok in [
+            ("Lied von Band", "Lied", "Band", True), ("Lied von Band", "Lied", "Andere", False), ("Lied von Band", "Lied 2", "Band", False),
+            ("Lied von Band", "Lied - 2011 Remaster", "Band", True), ("Lied von Band", "Lied", "", True),
+            ("Traum von Amsterdam von Axel", "Traum von Amsterdam", "Axel", True), ("Traum von Amsterdam von Axel", "Traum", "Axel", False),
+            ("Lied von Herbert von Karajan", "Lied", "Herbert von Karajan", True)]:
+            self.assertEqual(run.is_song(wanted, title, credit), ok, (wanted, title, credit))
 
     def test_music_rejects_bad_commands(self):
         self.speaker()
