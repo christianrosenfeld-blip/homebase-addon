@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -187,6 +188,32 @@ def error_text(err: Exception) -> str:
     return str(err)
 
 
+def plain_words(text: str) -> str:
+    """Für Vergleiche: ohne Klammerzusätze, Akzente, Satzzeichen und Großschreibung."""
+    text = re.sub(r"[(\[][^)\]]*[)\]]", " ", text)
+    text = "".join(ch for ch in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(ch))
+    return " ".join(re.findall(r"[^\W_]+", text))
+
+
+OTHER_VERSION = re.compile(r"\b(live|remix|karaoke|instrumental|cover|tribute)\b", re.I)
+
+
+def is_song(wanted: str, title: str, credits: str) -> bool:
+    """Ob der laufende Titel der gewünschte ist. wanted: „Titel von Interpret“, credits: Interpret und Album laut Echo."""
+    if OTHER_VERSION.search(title) and not OTHER_VERSION.search(wanted):
+        return False
+    # „Lied - 2011 Remaster“ ist dasselbe Lied
+    name = plain_words(re.sub(r"\s+-\s+.*(remaster|version|edit|mono|stereo).*$", "", title, flags=re.I))
+    text = plain_words(wanted)
+    if not name or not text.startswith(name + " von "):
+        return False
+    artist = [w for w in text[len(name) + 5:].split() if w not in ("und", "and", "the", "die", "der", "das")]
+    if name != text.rpartition(" von ")[0]:
+        # „von“ steht auch im Titel oder im Namen: Dann muss der Name gleich nach dem Titel beginnen
+        artist = artist[:1]
+    return not artist or not plain_words(credits) or bool(set(artist) & set(plain_words(credits).split()))
+
+
 def decode_code(code: str) -> dict:
     """Verbindungscode aus HOMEBASE: base64url(JSON {u: Supabase-URL, k: öffentlicher Schlüssel, t: Token})."""
     code = code.strip()
@@ -304,6 +331,8 @@ class Connector:
         # Nach einem Befehl den neuen Zustand gleich melden, nicht erst beim nächsten Abgleich
         self.changed = threading.Event()
         self.waits = True
+        # Formulierung, mit der Alexa zuletzt den richtigen Titel gefunden hat
+        self.wording = 0
         self.maint_seen: dict[str, str] | None = None
         self.maint_next = 0.0
 
@@ -438,8 +467,62 @@ class Connector:
             if err.code != 400 or not device:
                 raise
             log.info("Apple Music nicht direkt verfügbar (%s), nutze Sprachbefehl", error_text(err))
-            self.ha("POST", "/services/alexa_devices/send_text_command",
-                    {"device_id": device, "text_command": f"spiele {search} auf Apple Music"}, timeout)
+            self.text_command(entity, f"spiele {search} auf Apple Music", timeout)
+
+    def text_command(self, entity: str, text: str, timeout: float):
+        self.ha("POST", "/services/alexa_devices/send_text_command", {"device_id": self.speakers[entity][1], "text_command": text}, timeout)
+
+    def playing(self, entity: str) -> tuple[str, str]:
+        """Laufender Titel sowie Interpret und Album, oder leer."""
+        st = self.ha("GET", f"/states/{entity}") or {}
+        a = st.get("attributes") or {}
+        if st.get("state") != "playing":
+            return "", ""
+        return str(a.get("media_title") or ""), f"{a.get('media_artist') or ''} {a.get('media_album_name') or ''}".strip()
+
+    def listen(self, entity: str, song: str, before: str, pause: float = 0.7) -> str | None:
+        """Wartet, bis der Echo meldet, was er spielt: "" = der richtige Titel, sonst der falsche, None = nicht feststellbar."""
+        wrong = 0
+        for _ in range(14):
+            time.sleep(pause)
+            if self.music is not None and not self.music.empty():
+                return None  # inzwischen wurde etwas anderes getippt, das geht vor
+            title, credits = self.playing(entity)
+            if title and is_song(song, title, credits):
+                return ""
+            # Kurz nach dem Start melden Echos manchmal noch Zwischenstände
+            wrong = wrong + 1 if title and title != before else 0
+            if wrong >= 4:
+                return title
+        return None if title else "nichts"
+
+    def play_song(self, entity: str, song: str, timeout: float):
+        """Startet genau einen Titel („Titel von Interpret“).
+
+        Alexa nimmt keine Titelnummer an, sondern nur einen Suchtext, und greift dabei oft daneben. Deshalb wird
+        geprüft, was der Echo spielt, und bei einem falschen Titel anders formuliert.
+        """
+        title, _, artist = song.rpartition(" von ")
+        ways = [
+            lambda: self.play_music(entity, song, timeout),
+            lambda: self.text_command(entity, f"spiele den Song {song} auf Apple Music", timeout),
+            lambda: self.play_music(entity, f"{artist} {title}".strip(), timeout),
+        ]
+        first, heard = self.wording, ""
+        for i in [first] + [n for n in range(len(ways)) if n != first]:
+            before = self.playing(entity)[0]
+            ways[i]()
+            result = self.listen(entity, song, before)
+            if result == "":
+                self.wording = i
+                return
+            if result is None and not (heard and before == heard):
+                return
+            heard = result or heard
+            log.info("Gewünscht: %s, Echo spielt: %s (Formulierung %d)", song, heard, i + 1)
+            if self.music is not None and not self.music.empty():
+                return
+        raise ValueError(f"Alexa findet „{song}“ nicht" + (f" und spielt „{heard}“." if heard != "nichts" else "."))
 
     def execute(self, c: dict, timeout: float = 10):
         data = c.get("data") or {}
@@ -451,7 +534,12 @@ class Connector:
                 self.ha("POST", "/services/home_connect/start_selected_program", body, timeout)
                 return
             if c["action"] == "play_music":
-                self.play_music(c["entity_id"], data["search"].strip(), timeout)
+                search = data["search"].strip()
+                # So schickt das Dashboard einen Treffer aus der Titelsuche
+                if search.startswith("den Song ") and " von " in search:
+                    self.play_song(c["entity_id"], search[9:], timeout)
+                else:
+                    self.play_music(c["entity_id"], search, timeout)
                 return
             if c["action"] == "set_volume":
                 self.ha("POST", "/services/media_player/volume_set", {"entity_id": c["entity_id"], "volume_level": data["volume"] / 100}, timeout)
