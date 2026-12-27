@@ -37,6 +37,8 @@ MUSIC_FEATURES = (("pause", 1), ("volume", 4), ("previous", 16), ("next", 32), (
 # Fernseher melden zusätzlich, ob sie sich ein- und ausschalten lassen und ob sie Apps starten
 TV_FEATURES = (("pause", 1), ("volume", 4), ("play", 16384), ("on", 128), ("off", 256), ("source", 2048), ("step", 1024))
 TV_ACTIONS = {"play", "pause", "set_volume", "turn_on", "turn_off", "select_option", "press"}
+# Soundbars verschlucken Lautstärke-Tasten, die zu dicht aufeinander folgen
+VOLUME_GAP = 0.15
 TV_KEYS = {"UP", "DOWN", "LEFT", "RIGHT", "ENTER", "BACK", "HOME", "VOLUMEUP", "VOLUMEDOWN", "MUTE"}
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
@@ -617,6 +619,8 @@ class Connector:
                 return
             if c["entity_id"] in self.tvs and c["action"] == "press":
                 self.ha("POST", "/services/webostv/button", {"entity_id": c["entity_id"], "button": data["option"]}, timeout)
+                if data["option"] in ("VOLUMEUP", "VOLUMEDOWN"):
+                    time.sleep(VOLUME_GAP)
                 return
             if c["action"] == "set_volume":
                 self.ha("POST", "/services/media_player/volume_set", {"entity_id": c["entity_id"], "volume_level": data["volume"] / 100}, timeout)

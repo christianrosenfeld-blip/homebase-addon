@@ -443,6 +443,17 @@ class ConnectorTest(unittest.TestCase):
             ("media_player/select_source", {**e, "source": "HDMI 1"}), ("webostv/button", {**e, "button": "UP"})])
         self.assertEqual(len(self.rpcs("connector_report")), len(bad))
 
+    def test_tv_volume_steps(self):
+        """Mehrere Stufen kommen alle an, mit Abstand, denn Soundbars verschlucken zu schnelle Tasten."""
+        self.w.tv_rows = [["media_player.tv", "Wohnzimmer"]]
+        self.w.states.append({"entity_id": "media_player.tv", "state": "on", "attributes": {"friendly_name": "LG", "supported_features": 1024}})
+        self.speaker()
+        with mock.patch.object(run.time, "sleep") as sleep:
+            calls = self.music_calls([("press", {"option": "VOLUMEUP"})] * 4 + [("press", {"option": "UP"})], "media_player.tv")
+        button = lambda key: ("webostv/button", {"entity_id": "media_player.tv", "button": key})
+        self.assertEqual(calls, [button("VOLUMEUP")] * 4 + [button("UP")])
+        self.assertEqual(sleep.call_args_list, [mock.call(run.VOLUME_GAP)] * 4)
+
     def test_timer(self):
         self.w.timer_rows = [["sensor.echo_kuche_nachster_timer", "Küche", "Echo Küche"]]
         self.w.states.append({"entity_id": "sensor.echo_kuche_nachster_timer", "state": "2026-12-27T19:00:00+00:00",
