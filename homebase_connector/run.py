@@ -27,13 +27,17 @@ HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "turn_off", "toggle"}, "scene": {"turn_on"},
            "vacuum": {"turn_on", "turn_off", "pause", "locate", "set_fan_speed"}, "climate": {"set_temperature"},
            "select": {"select_option", "start_program"}, "button": {"press"},
-           "media_player": {"play", "pause", "next", "previous", "set_volume", "play_music"}}
+           "media_player": {"play", "pause", "next", "previous", "set_volume", "play_music", "turn_on", "turn_off", "select_option", "press"}}
 # Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
 SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base",
                ("media_player", "play"): "media_play", ("media_player", "pause"): "media_pause",
                ("media_player", "next"): "media_next_track", ("media_player", "previous"): "media_previous_track"}
 # Was ein Lautsprecher gerade kann, meldet Home Assistant als Bitfeld (MediaPlayerEntityFeature)
 MUSIC_FEATURES = (("pause", 1), ("volume", 4), ("previous", 16), ("next", 32), ("search", 512), ("play", 16384))
+# Fernseher melden zusätzlich, ob sie sich ein- und ausschalten lassen und ob sie Apps starten
+TV_FEATURES = (("pause", 1), ("volume", 4), ("play", 16384), ("on", 128), ("off", 256), ("source", 2048), ("step", 1024))
+TV_ACTIONS = {"play", "pause", "set_volume", "turn_on", "turn_off", "select_option", "press"}
+TV_KEYS = {"UP", "DOWN", "LEFT", "RIGHT", "ENTER", "BACK", "HOME", "VOLUMEUP", "VOLUMEDOWN", "MUTE"}
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
               "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action",
@@ -111,6 +115,13 @@ MUSIC_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
     "{%- for e in integration_entities('alexa_devices') | select('match', '^media_player\\\\.') -%}"
     "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_id(e) or '']] -%}"
+    "{%- endfor -%}{{ ns.out | to_json }}"
+)
+# Fernseher der Integration „LG webOS TV“: [Entität, Raum]
+TV_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for e in integration_entities('webostv') | select('match', '^media_player\\\\.') -%}"
+    "{%- set ns.out = ns.out + [[e, area_name(e) or '']] -%}"
     "{%- endfor -%}{{ ns.out | to_json }}"
 )
 # Einkaufsliste der Integration „Alexa Devices“: [Entität, Name]
@@ -260,6 +271,23 @@ def music(st: dict, area: str) -> dict:
     return d
 
 
+def television(st: dict, area: str) -> dict:
+    """Fernseher mit laufender App und Lautstärke. Einen Titel gibt es nur beim Fernsehsender."""
+    a = st.get("attributes") or {}
+    features = a.get("supported_features") or 0
+    volume = a.get("volume_level")
+    d = slim(st)
+    d["attributes"] = {
+        "ctl": "tv", "can": [name for name, bit in TV_FEATURES if features & bit],
+        **({"volume": round(volume * 100)} if isinstance(volume, (int, float)) else {}),
+        **({"options": [str(o)[:120] for o in a["source_list"]][:100]} if isinstance(a.get("source_list"), list) else {}),
+        **({"source": str(a["source"])[:120]} if a.get("source") else {}),
+        **({"title": str(a["media_title"])[:200]} if a.get("media_title") else {}),
+    }
+    d["area"] = area
+    return d
+
+
 def people(states: list) -> dict[str, dict]:
     """Personen aus Home Assistant, nur mit „zuhause“ oder „nicht zuhause“ laut Router (WLAN).
 
@@ -297,6 +325,8 @@ def valid_command(c: dict) -> bool:
     if c["action"] == "play_music":
         v = data.get("search") if set(data) == {"search"} else None
         return isinstance(v, str) and 1 <= len(v.strip()) <= 100 and v.isprintable()
+    if c["action"] == "press":
+        return dom == "media_player" and set(data) == {"option"} and data["option"] in TV_KEYS
     if c["action"] in ("select_option", "set_fan_speed"):
         key = "option" if c["action"] == "select_option" else "fan_speed"
         return set(data) == {key} and isinstance(data[key], str) and 1 <= len(data[key]) <= 120
@@ -322,11 +352,15 @@ class Connector:
         self.controls: dict[str, tuple[str, str, str, str]] = {}
         # Lautsprecher → (Raum, Geräte-ID in Home Assistant)
         self.speakers: dict[str, tuple[str, str]] = {}
+        # Fernseher → Raum
+        self.tvs: dict[str, str] = {}
         # Langsame Befehle (Cloud von Roborock, Bosch und Amazon) laufen getrennt, damit Licht nie wartet
         self.slow: queue.Queue | None = None
         # Lautsprecher haben eine eigene Warteschlange, damit Pause nicht auf Roboter oder Waschmaschine wartet
         self.music: queue.Queue | None = None
-        # Lautsprecher → jüngster Lautstärkebefehl. Ältere, die noch warten, werden übersprungen
+        # Auch der Fernseher wartet auf niemanden: Reagiert er nicht, sollen Licht und Musik weiterlaufen
+        self.tv: queue.Queue | None = None
+        # Lautsprecher und Fernseher → jüngster Lautstärkebefehl. Ältere, die noch warten, werden übersprungen
         self.volume: dict[str, int] = {}
         # Nach einem Befehl den neuen Zustand gleich melden, nicht erst beim nächsten Abgleich
         self.changed = threading.Event()
@@ -365,6 +399,12 @@ class Connector:
             self.speakers = {e: (a, dev) for e, a, dev in rows or []}
         except Exception as err:  # noqa: BLE001
             log.warning("Lautsprecher nicht lesbar: %s", err)
+        try:
+            rendered = self.ha("POST", "/template", {"template": TV_TEMPLATE})
+            rows = json.loads(rendered) if isinstance(rendered, str) else rendered
+            self.tvs = {e: a for e, a in rows or []}
+        except Exception as err:  # noqa: BLE001
+            log.warning("Fernseher nicht lesbar: %s", err)
 
     def current(self) -> dict[str, dict]:
         states = self.ha("GET", "/states") or []
@@ -389,6 +429,8 @@ class Connector:
                 out[d["entity_id"]] = d
             elif st.get("entity_id") in self.speakers:
                 out[st["entity_id"]] = music(st, self.speakers[st["entity_id"]][0])
+            elif st.get("entity_id") in self.tvs:
+                out[st["entity_id"]] = television(st, self.tvs[st["entity_id"]])
             elif kind := kinds.get(st.get("entity_id")):
                 area, _, dev, integration = self.controls[st["entity_id"]]
                 if integration == "home_connect" and dev not in washers:
@@ -445,6 +487,11 @@ class Connector:
             return False
         attrs = (self.sent.get(c["entity_id"]) or {}).get("attributes") or {}
         data = c.get("data") or {}
+        if attrs.get("ctl") == "tv":
+            if c["action"] not in TV_ACTIONS:
+                return False
+        elif c["domain"] == "media_player" and c["action"] in ("turn_on", "turn_off", "select_option", "press"):
+            return False
         if c["action"] == "set_fan_speed":
             return data["fan_speed"] in (attrs.get("fan_speed_list") or [])
         if c["action"] == "select_option":
@@ -546,6 +593,12 @@ class Connector:
                 else:
                     self.play_music(c["entity_id"], search, timeout)
                 return
+            if c["entity_id"] in self.tvs and c["action"] == "select_option":
+                self.ha("POST", "/services/media_player/select_source", {"entity_id": c["entity_id"], "source": data["option"]}, timeout)
+                return
+            if c["entity_id"] in self.tvs and c["action"] == "press":
+                self.ha("POST", "/services/webostv/button", {"entity_id": c["entity_id"], "button": data["option"]}, timeout)
+                return
             if c["action"] == "set_volume":
                 self.ha("POST", "/services/media_player/volume_set", {"entity_id": c["entity_id"], "volume_level": data["volume"] / 100}, timeout)
                 return
@@ -592,6 +645,10 @@ class Connector:
                 if c["action"] == "set_volume":
                     self.volume[c["entity_id"]] = c["id"]
                 self.music.put(c)
+            elif self.tv is not None and c["entity_id"] in self.tvs:
+                if c["action"] == "set_volume":
+                    self.volume[c["entity_id"]] = c["id"]
+                self.tv.put(c)
             elif self.slow is not None and c["entity_id"] in self.controls:
                 self.slow.put(c)
             else:
@@ -715,8 +772,8 @@ def main():
         time.sleep(300)
         return
     conn = Connector(cfg, token)
-    conn.slow, conn.music = queue.Queue(), queue.Queue()
-    for jobs in (conn.slow, conn.music):
+    conn.slow, conn.music, conn.tv = queue.Queue(), queue.Queue(), queue.Queue()
+    for jobs in (conn.slow, conn.music, conn.tv):
         threading.Thread(target=conn.run_queue, args=(jobs,), daemon=True).start()
     log.info("HOMEBASE Connector startet (%s)", cfg["url"])
     threading.Thread(target=AlexaList(conn, options.get("alexa_list") or "").run, daemon=True).start()
