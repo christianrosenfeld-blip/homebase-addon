@@ -454,6 +454,17 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(calls, [button("VOLUMEUP")] * 4 + [button("UP")])
         self.assertEqual(sleep.call_args_list, [mock.call(run.VOLUME_GAP)] * 4)
 
+    def test_weather(self):
+        self.c.refresh_entities()
+        self.assertNotIn("sensor.homebase_wetter", self.c.current())
+        self.w.states += [
+            {"entity_id": "weather.andere", "state": "sunny", "attributes": {"temperature": 30}},
+            {"entity_id": "weather.forecast_home", "state": "snowy", "attributes": {"temperature": -1.6, "temperature_unit": "°C", "friendly_name": "Forecast Musterstadt"}}]
+        self.assertEqual(self.c.current()["sensor.homebase_wetter"], {
+            "entity_id": "sensor.homebase_wetter", "name": "Wetter", "state": "snowy", "area": "", "attributes": {"ctl": "weather", "temperature": -2}})
+        self.w.states[-1]["state"] = "unavailable"
+        self.assertEqual(self.c.current()["sensor.homebase_wetter"]["state"], "sunny")
+
     def test_timer(self):
         self.w.timer_rows = [["sensor.echo_kuche_nachster_timer", "Küche", "Echo Küche"]]
         self.w.states.append({"entity_id": "sensor.echo_kuche_nachster_timer", "state": "2026-12-27T19:00:00+00:00",
