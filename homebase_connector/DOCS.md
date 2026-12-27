@@ -12,6 +12,7 @@ Was der Connector tut:
 - Er gleicht die gemeinsame Einkaufsliste mit der Alexa-Einkaufsliste ab, wenn hier die Integration „Alexa Devices“ eingerichtet ist (Home Assistant ab 2026.7). Andere Alexa-Listen verlassen Home Assistant nicht. Wird die Liste nicht automatisch erkannt, ihre Entität unter **Konfiguration → alexa_list** eintragen (z. B. `todo.einkaufsliste`).
 - Von Echo-Lautsprechern der Integration „Alexa Devices“ (Home Assistant ab 2026.6) meldet er Titel, Interpret und Lautstärke und startet auf Wunsch Musik über Apple Music. Apple Music muss dafür in der Alexa-App verknüpft sein.
 - Von Echos der Integration „Alexa Devices“ meldet er, wann der nächste Timer abläuft. Wecker und Erinnerungen überträgt er nicht.
+- Vom Wetter überträgt er nur Zustand und Temperatur, nicht den Ort. Bevorzugt wird die Vorhersage, die Home Assistant selbst einrichtet (`weather.forecast_…`).
 - Von Fernsehern der Integration „LG webOS TV“ meldet er, ob sie laufen, welche App offen ist und wie laut sie sind. Er kann sie schalten, Apps starten und Tasten der Fernbedienung drücken.
 - Er holt Befehle aus HOMEBASE ab (an, aus, umschalten, Helligkeit) und führt sie hier aus.
 - Er baut nur ausgehende Verbindungen auf. Home Assistant muss nicht aus dem Internet erreichbar sein.

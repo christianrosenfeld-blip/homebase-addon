@@ -41,6 +41,7 @@ TV_ACTIONS = {"play", "pause", "set_volume", "turn_on", "turn_off", "select_opti
 VOLUME_GAP = 0.15
 TV_KEYS = {"UP", "DOWN", "LEFT", "RIGHT", "ENTER", "BACK", "HOME", "VOLUMEUP", "VOLUMEDOWN", "MUTE"}
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
+WEATHER_ID = "sensor.homebase_wetter"
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
               "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action",
               "fan_speed", "fan_speed_list")
@@ -265,6 +266,23 @@ def slim(st: dict) -> dict:
     }
 
 
+def weather(states: list[dict]) -> dict:
+    """Das Wetter zuhause: nur Zustand und Temperatur, kein Ort.
+
+    Läuft als Sensor, damit die Datenbank keine neue Geräteart braucht. Bevorzugt wird die Vorhersage, die Home Assistant selbst einrichtet.
+    """
+    found = [st for st in states if str(st.get("entity_id", "")).startswith("weather.") and st.get("state") not in (None, "", "unknown", "unavailable")]
+    if not found:
+        return {}
+    st = min(found, key=lambda s: (not s["entity_id"].startswith("weather.forecast_"), s["entity_id"]))
+    a = st.get("attributes") or {}
+    t = a.get("temperature")
+    if isinstance(t, (int, float)) and a.get("temperature_unit") == "°F":
+        t = (t - 32) / 1.8
+    return {WEATHER_ID: {"entity_id": WEATHER_ID, "name": "Wetter", "state": str(st["state"])[:255], "area": "",
+                         "attributes": {"ctl": "weather", **({"temperature": round(t)} if isinstance(t, (int, float)) else {})}}}
+
+
 def music(st: dict, area: str) -> dict:
     """Lautsprecher mit dem, was gerade läuft. Cover und Spielposition bleiben weg."""
     a = st.get("attributes") or {}
@@ -425,7 +443,7 @@ class Connector:
 
     def current(self) -> dict[str, dict]:
         states = self.ha("GET", "/states") or []
-        out = people(states)
+        out = {**people(states), **weather(states)}
         kinds = {st["entity_id"]: k for st in states if (c := self.controls.get(st.get("entity_id"))) and c[2]
                  and (k := control_kind(st, c[3]))}
         # Bei Home Connect nur Geräte mit Waschprogrammen
