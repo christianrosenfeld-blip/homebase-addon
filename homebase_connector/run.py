@@ -25,9 +25,14 @@ log = logging.getLogger("homebase")
 HA_API = os.environ.get("HA_API", "http://supervisor/core/api")
 ALLOWED = {"light": {"turn_on", "turn_off", "toggle"}, "switch": {"turn_on", "turn_off", "toggle"}, "scene": {"turn_on"},
            "vacuum": {"turn_on", "turn_off", "pause", "locate", "set_fan_speed"}, "climate": {"set_temperature"},
-           "select": {"select_option", "start_program"}, "button": {"press"}}
+           "select": {"select_option", "start_program"}, "button": {"press"},
+           "media_player": {"play", "pause", "next", "previous", "set_volume", "play_music"}}
 # Saugroboter: Einschalten = Reinigung starten, Ausschalten = zurück zur Station
-SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base"}
+SERVICE_MAP = {("vacuum", "turn_on"): "start", ("vacuum", "turn_off"): "return_to_base",
+               ("media_player", "play"): "media_play", ("media_player", "pause"): "media_pause",
+               ("media_player", "next"): "media_next_track", ("media_player", "previous"): "media_previous_track"}
+# Was ein Lautsprecher gerade kann, meldet Home Assistant als Bitfeld (MediaPlayerEntityFeature)
+MUSIC_FEATURES = (("pause", 1), ("volume", 4), ("previous", 16), ("next", 32), ("search", 512), ("play", 16384))
 SYNC_DOMAINS = ("light", "switch", "scene", "vacuum", "climate", "sensor", "binary_sensor")
 KEEP_ATTRS = ("brightness", "supported_color_modes", "color_mode", "unit_of_measurement", "device_class", "icon", "battery_level", "is_hue_group", "hue_type",
               "current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step", "hvac_action",
@@ -99,6 +104,13 @@ WASHER_OPTIONS = (
     ("temperature", "laundry_care_washer_enum_type_temperature_"), ("spin", "laundry_care_washer_enum_type_spin_speed_"),
     ("rinse_plus", "laundry_care_washer_enum_type_rinse_plus_"), ("stains", "laundry_care_washer_enum_type_stains_"),
     ("vario", "laundry_care_common_enum_type_vario_perfect_"),
+)
+# Echo-Lautsprecher der Integration „Alexa Devices“ (ab Home Assistant 2026.6): [Entität, Raum, Geräte-ID]
+MUSIC_TEMPLATE = (
+    "{%- set ns = namespace(out=[]) -%}"
+    "{%- for e in integration_entities('alexa_devices') | select('match', '^media_player\\\\.') -%}"
+    "{%- set ns.out = ns.out + [[e, area_name(e) or '', device_id(e) or '']] -%}"
+    "{%- endfor -%}{{ ns.out | to_json }}"
 )
 # Einkaufsliste der Integration „Alexa Devices“: [Entität, Name]
 ALEXA_TEMPLATE = (
@@ -206,6 +218,21 @@ def slim(st: dict) -> dict:
     }
 
 
+def music(st: dict, area: str) -> dict:
+    """Lautsprecher mit dem, was gerade läuft. Cover und Spielposition bleiben weg."""
+    a = st.get("attributes") or {}
+    features = a.get("supported_features") or 0
+    volume = a.get("volume_level")
+    d = slim(st)
+    d["attributes"] = {
+        "ctl": "music", "can": [name for name, bit in MUSIC_FEATURES if features & bit],
+        **({"volume": round(volume * 100)} if isinstance(volume, (int, float)) else {}),
+        **({k: str(a[f"media_{k}"])[:200] for k in ("title", "artist") if a.get(f"media_{k}")} if st.get("state") in ("playing", "paused") else {}),
+    }
+    d["area"] = area
+    return d
+
+
 def people(states: list) -> dict[str, dict]:
     """Personen aus Home Assistant, nur mit „zuhause“ oder „nicht zuhause“ laut Router (WLAN).
 
@@ -236,7 +263,13 @@ def valid_command(c: dict) -> bool:
         return False
     data = c.get("data") or {}
     if data == {}:
-        return dom != "climate" and c["action"] not in ("select_option", "set_fan_speed")
+        return dom != "climate" and c["action"] not in ("select_option", "set_fan_speed", "set_volume", "play_music")
+    if c["action"] == "set_volume":
+        v = data.get("volume") if set(data) == {"volume"} else None
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100
+    if c["action"] == "play_music":
+        v = data.get("search") if set(data) == {"search"} else None
+        return isinstance(v, str) and 1 <= len(v.strip()) <= 100 and v.isprintable()
     if c["action"] in ("select_option", "set_fan_speed"):
         key = "option" if c["action"] == "select_option" else "fan_speed"
         return set(data) == {key} and isinstance(data[key], str) and 1 <= len(data[key]) <= 120
@@ -260,7 +293,9 @@ class Connector:
         self.robots: dict[str, tuple[str, str]] = {}
         # Entität → (Raum, Geräte-ID in Home Assistant, anonyme Gerätekennung, Integration)
         self.controls: dict[str, tuple[str, str, str, str]] = {}
-        # Langsame Befehle (Cloud von Roborock und Bosch) laufen getrennt, damit Licht nie wartet
+        # Lautsprecher → (Raum, Geräte-ID in Home Assistant)
+        self.speakers: dict[str, tuple[str, str]] = {}
+        # Langsame Befehle (Cloud von Roborock, Bosch und Amazon) laufen getrennt, damit Licht nie wartet
         self.slow: queue.Queue | None = None
         self.maint_seen: dict[str, str] | None = None
         self.maint_next = 0.0
@@ -288,6 +323,12 @@ class Connector:
                 for e, a, dev, ident, i in rows or []}
         except Exception as err:  # noqa: BLE001
             log.warning("Bedienelemente nicht lesbar: %s", err)
+        try:
+            rendered = self.ha("POST", "/template", {"template": MUSIC_TEMPLATE})
+            rows = json.loads(rendered) if isinstance(rendered, str) else rendered
+            self.speakers = {e: (a, dev) for e, a, dev in rows or []}
+        except Exception as err:  # noqa: BLE001
+            log.warning("Lautsprecher nicht lesbar: %s", err)
 
     def current(self) -> dict[str, dict]:
         states = self.ha("GET", "/states") or []
@@ -310,6 +351,8 @@ class Connector:
                 d["attributes"] = {"maint": kind, "robot": robot[:60], **({"unit_of_measurement": unit} if unit else {})}
                 d["area"] = area
                 out[d["entity_id"]] = d
+            elif st.get("entity_id") in self.speakers:
+                out[st["entity_id"]] = music(st, self.speakers[st["entity_id"]][0])
             elif kind := kinds.get(st.get("entity_id")):
                 area, _, dev, integration = self.controls[st["entity_id"]]
                 if integration == "home_connect" and dev not in washers:
@@ -372,10 +415,24 @@ class Connector:
             return "ctl" in attrs and data["option"] in (attrs.get("options") or [])
         if c["action"] == "start_program":
             return attrs.get("ctl") == "program" and bool(self.controls.get(c["entity_id"], ("", ""))[1])
-        return c["domain"] != "button" or "ctl" in attrs
+        return c["domain"] not in ("button", "media_player") or "ctl" in attrs
 
     def report(self, c: dict, error: str):
         self.rpc("connector_report", {"p_token": self.cfg["token"], "p_command": c["id"], "p_error": error[:300]})
+
+    def play_music(self, entity: str, search: str, timeout: float):
+        """Startet Apple Music. Kennt die Integration den Dienst nicht, übernimmt es ein Sprachbefehl als Text."""
+        try:
+            self.ha("POST", "/services/media_player/play_media",
+                    {"entity_id": entity, "media_content_type": "APPLE_MUSIC", "media_content_id": search}, timeout)
+        except urllib.error.HTTPError as err:
+            # 400: Eingabe abgelehnt, es wurde sicher nichts gestartet. Alles andere könnte doppelt starten.
+            device = self.speakers.get(entity, ("", ""))[1]
+            if err.code != 400 or not device:
+                raise
+            log.info("Apple Music nicht direkt verfügbar (%s), nutze Sprachbefehl", error_text(err))
+            self.ha("POST", "/services/alexa_devices/send_text_command",
+                    {"device_id": device, "text_command": f"spiele {search} auf Apple Music"}, timeout)
 
     def execute(self, c: dict, timeout: float = 10):
         data = c.get("data") or {}
@@ -385,6 +442,12 @@ class Connector:
                 if "finish_in" in data:
                     body["b_s_h_common_option_finish_in_relative"] = data["finish_in"]
                 self.ha("POST", "/services/home_connect/start_selected_program", body, timeout)
+                return
+            if c["action"] == "play_music":
+                self.play_music(c["entity_id"], data["search"].strip(), timeout)
+                return
+            if c["action"] == "set_volume":
+                self.ha("POST", "/services/media_player/volume_set", {"entity_id": c["entity_id"], "volume_level": data["volume"] / 100}, timeout)
                 return
             service = SERVICE_MAP.get((c["domain"], c["action"]), c["action"])
             self.ha("POST", f"/services/{c['domain']}/{service}", {"entity_id": c["entity_id"], **data}, timeout)
@@ -408,7 +471,7 @@ class Connector:
             if not self.allowed(c):
                 log.warning("Befehl abgelehnt: %s", c)
                 self.report(c, "nicht erlaubt")
-            elif self.slow is not None and c["entity_id"] in self.controls:
+            elif self.slow is not None and (c["entity_id"] in self.controls or c["entity_id"] in self.speakers):
                 self.slow.put(c)
             else:
                 self.execute(c)
