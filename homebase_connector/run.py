@@ -811,7 +811,7 @@ def main():
                 n = conn.sync(full=True)
                 last_full = last_states = t
                 log.info("Vollständiger Abgleich: %d Geräte", n)
-            elif t - last_states > (0.8 if t < eager else 3):
+            elif t - last_states > 0.8:  # nur innerhalb des Heimnetzes, übertragen werden allein Änderungen
                 conn.sync(full=False)
                 last_states = t
             if not started:  # erst jetzt ist bekannt, welche Geräte es gibt
