@@ -1,6 +1,8 @@
 import base64
+import io
 import json
 import unittest
+import urllib.error
 
 import run
 
@@ -20,12 +22,18 @@ class FakeWorld:
         self.commands = []
         self.robot_rows = []
         self.control_rows = []
+        self.speaker_rows = []
+        self.no_provider = False
         self.notify_fails = False
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, headers, body))
         if url.endswith("/template") and "'identifiers'" in body["template"]:
             return json.dumps(self.control_rows)
+        if url.endswith("/template") and "^media_player" in body["template"]:
+            return json.dumps(self.speaker_rows)
+        if url.endswith("/play_media") and self.no_provider:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"message": "Invalid music provider"}'))
         if url.endswith("/template") and "roborock') | select" in body["template"]:
             return json.dumps(self.robot_rows)
         if url.endswith("/rpc/connector_app"):
@@ -286,6 +294,52 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(pings()), 3)
         self.c.check_maintenance(5000)
         self.assertEqual(len(pings()), 4)
+
+
+    def speaker(self):
+        self.w.speaker_rows = [["media_player.kueche", "Küche", "dev1"]]
+        self.w.states.append({"entity_id": "media_player.kueche", "state": "playing", "attributes": {
+            "friendly_name": "Echo Küche", "volume_level": 0.35, "media_title": "Lied", "media_artist": "Band", "media_position": 12,
+            "entity_picture": "/api/x?token=geheim", "supported_features": 1 | 4 | 8 | 32 | 512 | 16384}})
+        self.w.states.append({"entity_id": "media_player.fernseher", "state": "on", "attributes": {}})
+        self.c.refresh_entities()
+        self.c.sync(full=True)
+
+    def test_speakers_are_synced_slim(self):
+        self.speaker()
+        devices = {d["entity_id"]: d for d in self.rpcs("connector_sync")[-1]["p_devices"]}
+        self.assertNotIn("media_player.fernseher", devices)
+        self.assertEqual(devices["media_player.kueche"], {
+            "entity_id": "media_player.kueche", "name": "Echo Küche", "state": "playing", "area": "Küche",
+            "attributes": {"ctl": "music", "can": ["pause", "volume", "next", "search", "play"], "volume": 35, "title": "Lied", "artist": "Band"}})
+
+    def music_calls(self, commands):
+        self.w.calls.clear()
+        self.w.commands = [{"id": i, "entity_id": "media_player.kueche", "domain": "media_player", "action": a, "data": d}
+                           for i, (a, d) in enumerate(commands)]
+        self.c.pull()
+        return [(u.split("/services/")[1], b) for _, u, _, b in self.w.calls if "/services/" in u]
+
+    def test_music_commands(self):
+        self.speaker()
+        e = {"entity_id": "media_player.kueche"}
+        self.assertEqual(self.music_calls([("pause", {}), ("next", {}), ("set_volume", {"volume": 40}), ("play_music", {"search": " Jazz "})]), [
+            ("media_player/media_pause", e), ("media_player/media_next_track", e), ("media_player/volume_set", {**e, "volume_level": 0.4}),
+            ("media_player/play_media", {**e, "media_content_type": "APPLE_MUSIC", "media_content_id": "Jazz"})])
+
+    def test_music_falls_back_to_text_command(self):
+        self.speaker()
+        self.w.no_provider = True
+        self.assertEqual(self.music_calls([("play_music", {"search": "Jazz"})])[-1], (
+            "alexa_devices/send_text_command", {"device_id": "dev1", "text_command": "spiele Jazz auf Apple Music"}))
+        self.assertFalse(self.rpcs("connector_report"))
+
+    def test_music_rejects_bad_commands(self):
+        self.speaker()
+        bad = [("set_volume", {}), ("set_volume", {"volume": 101}), ("play_music", {}), ("play_music", {"search": "  "}),
+               ("play_music", {"search": "a\nb"}), ("play_music", {"search": "x" * 101}), ("turn_on", {})]
+        self.assertEqual(self.music_calls(bad), [])
+        self.assertEqual(len(self.rpcs("connector_report")), len(bad))
 
 
 class AlexaWorld:
