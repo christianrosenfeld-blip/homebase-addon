@@ -24,6 +24,7 @@ class FakeWorld:
         self.robot_rows = []
         self.control_rows = []
         self.speaker_rows = []
+        self.tv_rows = []
         self.no_provider = False
         self.notify_fails = False
         self.old_database = False
@@ -33,6 +34,8 @@ class FakeWorld:
         self.calls.append((method, url, headers, body))
         if url.endswith("/template") and "'identifiers'" in body["template"]:
             return json.dumps(self.control_rows)
+        if url.endswith("/template") and "'webostv'" in body["template"]:
+            return json.dumps(self.tv_rows)
         if url.endswith("/template") and "^media_player" in body["template"]:
             return json.dumps(self.speaker_rows)
         if url.endswith("/play_media") and self.no_provider:
@@ -342,9 +345,9 @@ class ConnectorTest(unittest.TestCase):
             "entity_id": "media_player.kueche", "name": "Echo Küche", "state": "playing", "area": "Küche",
             "attributes": {"ctl": "music", "can": ["pause", "volume", "next", "search", "play"], "volume": 35, "title": "Lied", "artist": "Band"}})
 
-    def music_calls(self, commands):
+    def music_calls(self, commands, entity="media_player.kueche"):
         self.w.calls.clear()
-        self.w.commands = [{"id": i, "entity_id": "media_player.kueche", "domain": "media_player", "action": a, "data": d}
+        self.w.commands = [{"id": i, "entity_id": entity, "domain": "media_player", "action": a, "data": d}
                            for i, (a, d) in enumerate(commands)]
         self.c.pull()
         return [(u.split("/services/")[1], b) for _, u, _, b in self.w.calls if "/services/" in u]
@@ -418,10 +421,29 @@ class ConnectorTest(unittest.TestCase):
             ("Lied von Herbert von Karajan", "Lied", "Herbert von Karajan", True)]:
             self.assertEqual(run.is_song(wanted, title, credit), ok, (wanted, title, credit))
 
+    def test_television(self):
+        self.w.tv_rows = [["media_player.tv", "Wohnzimmer"]]
+        self.w.states.append({"entity_id": "media_player.tv", "state": "playing", "attributes": {
+            "friendly_name": "LG", "volume_level": 0.12, "source": "Netflix", "source_list": ["HDMI 1", "Netflix"], "app_id": "netflix",
+            "entity_picture": "/api/x?token=geheim", "supported_features": 1 | 4 | 256 | 1024 | 2048 | 16384}})
+        self.speaker()
+        devices = {d["entity_id"]: d for d in self.rpcs("connector_sync")[-1]["p_devices"]}
+        self.assertEqual(devices["media_player.tv"], {
+            "entity_id": "media_player.tv", "name": "LG", "state": "playing", "area": "Wohnzimmer",
+            "attributes": {"ctl": "tv", "can": ["pause", "volume", "play", "off", "source", "step"], "volume": 12,
+                           "options": ["HDMI 1", "Netflix"], "source": "Netflix"}})
+        e = {"entity_id": "media_player.tv"}
+        good = [("turn_on", {}), ("turn_off", {}), ("pause", {}), ("set_volume", {"volume": 14}), ("select_option", {"option": "HDMI 1"}), ("press", {"option": "UP"})]
+        bad = [("select_option", {"option": "Fremd"}), ("press", {"option": "POWER"}), ("press", {}), ("play_music", {"search": "Jazz"}), ("next", {})]
+        self.assertEqual(self.music_calls(good + bad, "media_player.tv"), [
+            ("media_player/turn_on", e), ("media_player/turn_off", e), ("media_player/media_pause", e), ("media_player/volume_set", {**e, "volume_level": 0.14}),
+            ("media_player/select_source", {**e, "source": "HDMI 1"}), ("webostv/button", {**e, "button": "UP"})])
+        self.assertEqual(len(self.rpcs("connector_report")), len(bad))
+
     def test_music_rejects_bad_commands(self):
         self.speaker()
         bad = [("set_volume", {}), ("set_volume", {"volume": 101}), ("play_music", {}), ("play_music", {"search": "  "}),
-               ("play_music", {"search": "a\nb"}), ("play_music", {"search": "x" * 101}), ("turn_on", {})]
+               ("play_music", {"search": "a\nb"}), ("play_music", {"search": "x" * 101}), ("turn_on", {}), ("press", {"option": "UP"})]
         self.assertEqual(self.music_calls(bad), [])
         self.assertEqual(len(self.rpcs("connector_report")), len(bad))
 
