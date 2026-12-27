@@ -297,6 +297,13 @@ class Connector:
         self.speakers: dict[str, tuple[str, str]] = {}
         # Langsame Befehle (Cloud von Roborock, Bosch und Amazon) laufen getrennt, damit Licht nie wartet
         self.slow: queue.Queue | None = None
+        # Lautsprecher haben eine eigene Warteschlange, damit Pause nicht auf Roboter oder Waschmaschine wartet
+        self.music: queue.Queue | None = None
+        # Lautsprecher → jüngster Lautstärkebefehl. Ältere, die noch warten, werden übersprungen
+        self.volume: dict[str, int] = {}
+        # Nach einem Befehl den neuen Zustand gleich melden, nicht erst beim nächsten Abgleich
+        self.changed = threading.Event()
+        self.waits = True
         self.maint_seen: dict[str, str] | None = None
         self.maint_next = 0.0
 
@@ -456,26 +463,61 @@ class Connector:
             log.warning("Befehl fehlgeschlagen: %s", text)
             self.report(c, text)
 
-    def run_slow(self):
+    def run_queue(self, jobs: queue.Queue):
         """Arbeitet langsame Befehle der Reihe nach ab (erst Programm wählen, dann starten)."""
         while True:
-            c = self.slow.get()
+            self.work(jobs.get())
+
+    def work(self, c: dict):
+        if c["action"] == "set_volume" and self.volume.get(c["entity_id"]) != c["id"]:
+            return
+        try:
+            self.execute(c, timeout=40)
+        except Exception as err:  # noqa: BLE001 - HOMEBASE kurz nicht erreichbar
+            log.warning("Rückmeldung nicht möglich: %s", err)
+        self.changed.set()
+
+    def fetch(self) -> list:
+        """Offene Befehle. connector_wait antwortet, sobald einer da ist; ältere Datenbanken kennen nur connector_pull."""
+        if self.waits:
             try:
-                self.execute(c, timeout=40)
-            except Exception as err:  # noqa: BLE001 - HOMEBASE kurz nicht erreichbar
-                log.warning("Rückmeldung nicht möglich: %s", err)
+                return self.rpc("connector_wait", {"p_token": self.cfg["token"]}) or []
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    raise
+                log.info("Schnelle Befehle noch nicht eingerichtet (SQL 20261227020000), frage jede Sekunde")
+                self.waits = False
+        return self.rpc("connector_pull", {"p_token": self.cfg["token"]}) or []
 
     def pull(self) -> int:
-        cmds = self.rpc("connector_pull", {"p_token": self.cfg["token"]}) or []
+        cmds = self.fetch()
         for c in cmds:
             if not self.allowed(c):
                 log.warning("Befehl abgelehnt: %s", c)
                 self.report(c, "nicht erlaubt")
-            elif self.slow is not None and (c["entity_id"] in self.controls or c["entity_id"] in self.speakers):
+            elif self.music is not None and c["entity_id"] in self.speakers:
+                if c["action"] == "set_volume":
+                    self.volume[c["entity_id"]] = c["id"]
+                self.music.put(c)
+            elif self.slow is not None and c["entity_id"] in self.controls:
                 self.slow.put(c)
             else:
                 self.execute(c)
+                self.changed.set()
         return len(cmds)
+
+    def run_pull(self):
+        """Holt Befehle in einem eigenen Thread, damit sie nie auf den Abgleich der Zustände warten."""
+        backoff = 2.0
+        while True:
+            try:
+                self.pull()
+                backoff = 2.0
+                time.sleep(0 if self.waits else 1)
+            except Exception as err:  # noqa: BLE001
+                log.warning("Befehle nicht abrufbar: %s, neuer Versuch in %.0f s", err, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 120)
 
 
 class AlexaList:
@@ -580,12 +622,14 @@ def main():
         time.sleep(300)
         return
     conn = Connector(cfg, token)
-    conn.slow = queue.Queue()
-    threading.Thread(target=conn.run_slow, daemon=True).start()
+    conn.slow, conn.music = queue.Queue(), queue.Queue()
+    for jobs in (conn.slow, conn.music):
+        threading.Thread(target=conn.run_queue, args=(jobs,), daemon=True).start()
     log.info("HOMEBASE Connector startet (%s)", cfg["url"])
     threading.Thread(target=AlexaList(conn, options.get("alexa_list") or "").run, daemon=True).start()
-    last_full = last_states = 0.0
+    last_full = last_states = eager = 0.0
     backoff = 2.0
+    started = False
     while True:
         try:
             t = time.monotonic()
@@ -594,16 +638,21 @@ def main():
                 n = conn.sync(full=True)
                 last_full = last_states = t
                 log.info("Vollständiger Abgleich: %d Geräte", n)
-            elif t - last_states > 3:
+            elif t - last_states > (0.8 if t < eager else 3):
                 conn.sync(full=False)
                 last_states = t
-            if conn.pull():
+            if not started:  # erst jetzt ist bekannt, welche Geräte es gibt
+                threading.Thread(target=conn.run_pull, daemon=True).start()
+                started = True
+            conn.check_maintenance(time.monotonic())
+            backoff = 2.0
+            if conn.changed.wait(0.5 if time.monotonic() < eager else 1):
+                conn.changed.clear()
                 time.sleep(0.4)
                 conn.sync(full=False)
                 last_states = time.monotonic()
-            conn.check_maintenance(time.monotonic())
-            backoff = 2.0
-            time.sleep(1)
+                # Amazon und Co. melden den neuen Zustand oft erst Sekunden später
+                eager = last_states + 10
         except urllib.error.HTTPError as err:
             if err.code in (401, 403) or b"invalid token" in (err.read() or b""):
                 log.error("HOMEBASE lehnt den Verbindungscode ab. Bitte neu erzeugen.")
