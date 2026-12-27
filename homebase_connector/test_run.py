@@ -25,6 +25,7 @@ class FakeWorld:
         self.speaker_rows = []
         self.no_provider = False
         self.notify_fails = False
+        self.old_database = False
 
     def __call__(self, method, url, headers, body=None, timeout=10):
         self.calls.append((method, url, headers, body))
@@ -44,7 +45,9 @@ class FakeWorld:
             return [["light.wohnzimmer", "Wohnzimmer"], ["scene.abend", ""], ["lock.haustuer", "Flur"]]
         if url.endswith("/states"):
             return self.states
-        if url.endswith("/rpc/connector_pull"):
+        if url.endswith("/rpc/connector_wait") and self.old_database:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"{}"))
+        if url.endswith(("/rpc/connector_pull", "/rpc/connector_wait")):
             c, self.commands = self.commands, []
             return c
         return None
@@ -178,6 +181,28 @@ class ConnectorTest(unittest.TestCase):
         self.c.pull()
         self.assertEqual([u.split("/services/")[1] for m, u, h, b in self.w.calls if "/services/" in u], ["light/turn_on"])
         self.assertEqual(self.c.slow.get_nowait()["id"], 1)
+
+    def test_old_database_falls_back_to_pull(self):
+        self.w.old_database = True
+        for _ in range(2):
+            self.w.commands = [{"id": 1, "entity_id": "light.wohnzimmer", "domain": "light", "action": "turn_on", "data": {}}]
+            self.assertEqual(self.c.pull(), 1)
+        self.assertEqual((len(self.rpcs("connector_wait")), len(self.rpcs("connector_pull"))), (1, 2))
+
+    def test_only_latest_volume_is_sent(self):
+        import queue
+        self.speaker()
+        self.c.slow, self.c.music = queue.Queue(), queue.Queue()
+        echo = {"entity_id": "media_player.kueche", "domain": "media_player"}
+        self.w.commands = [{"id": 1, **echo, "action": "set_volume", "data": {"volume": 30}}, {"id": 2, **echo, "action": "pause", "data": {}},
+                           {"id": 3, **echo, "action": "set_volume", "data": {"volume": 40}}]
+        self.c.pull()
+        self.assertTrue(self.c.slow.empty())
+        while not self.c.music.empty():
+            self.c.work(self.c.music.get())
+        self.assertEqual([(u.split("/services/")[1], b.get("volume_level")) for m, u, h, b in self.w.calls if "/services/" in u],
+                         [("media_player/media_pause", None), ("media_player/volume_set", 0.4)])
+        self.assertTrue(self.c.changed.is_set())
 
     def test_error_text_uses_home_assistant_message(self):
         import io
