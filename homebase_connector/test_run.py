@@ -391,6 +391,18 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(self.song([("Irgendwas", "Andere"), ("Irgendwas", "Andere"), ("Größtes Lied (Live)", "Bänd")])), 3)
         self.assertEqual(self.rpcs("connector_report")[-1]["p_error"], "Alexa findet „Größtes Lied von Bänd & Gast“ nicht und spielt „Größtes Lied (Live)“.")
 
+    def test_song_again_does_not_trust_the_old_report(self):
+        """Dasselbe Lied noch einmal: Der Echo meldet erst den alten Stand und spielt dann etwas anderes."""
+        self.speaker()
+        polls = {"n": 0}
+        def playing(_):
+            polls["n"] += 1
+            return ("Lied", "Band") if polls["n"] <= 4 else ("Irgendwas", "Andere")
+        with mock.patch.object(run.time, "sleep"), mock.patch.object(self.c, "playing", playing):
+            self.assertEqual(self.c.listen("media_player.echo", "Lied von Band", "Lied"), "Irgendwas")
+        with mock.patch.object(run.time, "sleep"), mock.patch.object(self.c, "playing", lambda _: ("Lied", "Band")):
+            self.assertEqual(self.c.listen("media_player.echo", "Lied von Band", "Lied"), "")
+
     def test_song_nothing_started(self):
         self.assertEqual(len(self.song([("", ""), ("", ""), ("", "")])), 3)
         self.assertEqual(self.rpcs("connector_report")[-1]["p_error"], "Alexa findet „Größtes Lied von Bänd & Gast“ nicht.")

@@ -482,14 +482,19 @@ class Connector:
 
     def listen(self, entity: str, song: str, before: str, pause: float = 0.7) -> str | None:
         """Wartet, bis der Echo meldet, was er spielt: "" = der richtige Titel, sonst der falsche, None = nicht feststellbar."""
-        wrong = 0
+        wrong = same = 0
         for _ in range(14):
             time.sleep(pause)
             if self.music is not None and not self.music.empty():
                 return None  # inzwischen wurde etwas anderes getippt, das geht vor
             title, credits = self.playing(entity)
             if title and is_song(song, title, credits):
-                return ""
+                # Lief derselbe Titel schon vorher, ist das oft noch die alte Meldung: erst glauben, wenn sie bleibt
+                same += 1
+                if title != before or same >= 8:
+                    return ""
+                continue
+            same = 0
             # Kurz nach dem Start melden Echos manchmal noch Zwischenstände
             wrong = wrong + 1 if title and title != before else 0
             if wrong >= 4:
