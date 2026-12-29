@@ -113,6 +113,17 @@ WASHER_OPTIONS = (
     ("rinse_plus", "laundry_care_washer_enum_type_rinse_plus_"), ("stains", "laundry_care_washer_enum_type_stains_"),
     ("vario", "laundry_care_common_enum_type_vario_perfect_"),
 )
+# So heißen dieselben Einstellungen in der Home-Assistant-Aktion „Programm und Optionen setzen“
+WASHER_FIELDS = {
+    "temperature": "laundry_care_washer_option_temperature", "spin": "laundry_care_washer_option_spin_speed",
+    "rinse_plus": "laundry_care_washer_option_rinse_plus", "stains": "laundry_care_washer_option_stains",
+    "vario": "laundry_care_common_option_vario_perfect", "silent": "laundry_care_common_option_silent_mode",
+    "prewash": "laundry_care_washer_option_prewash", "less_ironing": "laundry_care_washer_option_less_ironing",
+    "water_plus": "laundry_care_washer_option_water_plus", "rinse_hold": "laundry_care_washer_option_rinse_hold",
+    "soak": "laundry_care_washer_option_soak", "mini_load": "laundry_care_washer_option_mini_load",
+    "intensive_plus": "laundry_care_washer_option_intensive_plus",
+    "idos1": "laundry_care_washer_option_i_dos_1_active", "idos2": "laundry_care_washer_option_i_dos_2_active",
+}
 # Echo-Lautsprecher der Integration „Alexa Devices“ (ab Home Assistant 2026.6): [Entität, Raum, Geräte-ID]
 MUSIC_TEMPLATE = (
     "{%- set ns = namespace(out=[]) -%}"
@@ -615,6 +626,46 @@ class Connector:
                 return
         raise ValueError(f"Alexa findet „{song}“ nicht" + (f" und spielt „{heard}“." if heard != "nichts" else "."))
 
+    def washer_settings(self, entity: str) -> dict[str, str]:
+        """Aktuelle Einstellungen der Maschine, z. B. {"program": …, "temperature": …}. Nicht verfügbare fehlen."""
+        dev = self.controls[entity][1]
+        out = {}
+        for st in self.ha("GET", "/states") or []:
+            c = self.controls.get(st.get("entity_id"))
+            if c and c[1] == dev and st["entity_id"].startswith("sensor.") and st.get("state") == "delayedstart":
+                out["waiting"] = "on"
+            elif c and c[1] == dev and st.get("state") not in (None, "", "unknown", "unavailable") and (kind := control_kind(st, c[3])):
+                out[kind] = st["state"]
+            elif c and c[1] == dev and st.get("state") == "unknown" and control_kind(st, c[3]) == "finish":
+                out["finish"] = "unknown"  # vorhanden, nur noch ohne Wert
+        return out
+
+    def change_finish(self, body: dict, timeout: float):
+        """Die Maschine wartet schon auf ihren Start: nur die Endzeit ändern, nichts neu starten."""
+        try:
+            self.ha("POST", "/services/home_connect/set_program_and_options", {**body, "affects_to": "active_program"}, timeout)
+        except urllib.error.HTTPError as err:
+            raise ValueError(f"finish_change: {error_text(err)}") from err
+
+    def start_with_finish(self, body: dict, settings: dict[str, str], timeout: float):
+        """Start mit Endzeit, wenn Home Assistant „Beenden in relativ“ für die Maschine nicht anbietet (home-assistant/core#189190).
+
+        „Ausgewähltes Programm starten“ lehnt die Endzeit dann ab. Diese Aktion reicht sie weiter, übernimmt aber
+        Temperatur, Schleudern usw. nicht von selbst. Programm und Endzeit gehen in einem Auftrag an die Maschine.
+        """
+        if "program" not in settings:
+            raise ValueError("Kein Programm gewählt")
+        if settings.get("speed_plus") == "on":
+            raise ValueError("finish_in: SpeedPerfect lässt sich nicht zusammen mit einer Endzeit übertragen")
+        for kind, field in WASHER_FIELDS.items():
+            if kind in settings:
+                body[field] = settings[kind] == "on" if settings[kind] in ("on", "off") else settings[kind]
+        try:
+            self.ha("POST", "/services/home_connect/set_program_and_options",
+                    {**body, "affects_to": "active_program", "program": settings["program"]}, timeout)
+        except urllib.error.HTTPError as err:
+            raise ValueError(f"finish_in: {error_text(err)}") from err
+
     def execute(self, c: dict, timeout: float = 10):
         data = c.get("data") or {}
         try:
@@ -622,6 +673,13 @@ class Connector:
                 body = {"device_id": self.controls[c["entity_id"]][1]}
                 if "finish_in" in data:
                     body["b_s_h_common_option_finish_in_relative"] = data["finish_in"]
+                    settings = self.washer_settings(c["entity_id"])
+                    if settings.get("waiting"):
+                        self.change_finish(body, timeout)
+                        return
+                    if "finish" not in settings:
+                        self.start_with_finish(body, settings, timeout)
+                        return
                 self.ha("POST", "/services/home_connect/start_selected_program", body, timeout)
                 return
             if c["action"] == "play_music":

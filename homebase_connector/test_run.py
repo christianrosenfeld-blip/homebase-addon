@@ -182,6 +182,39 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(calls[3][1], {"device_id": "devW", "b_s_h_common_option_finish_in_relative": 9000})
         self.assertEqual([b["p_command"] for b in self.rpcs("connector_report")], [1, 4, 6, 7, 9, 10])
 
+    def test_finish_time_without_finish_entity(self):
+        self.controls()
+        state = {s["entity_id"]: s for s in self.w.states}
+        program, t = "laundry_care_washer_program_cotton", "laundry_care_washer_enum_type_"
+        state["number.wm_beenden_in_relativ"]["state"] = "unavailable"
+        state["select.wm_ausgewahltes_programm"]["state"] = program
+        state["select.wm_temperatur"]["state"] = t + "temperature_g_c_40"
+        state["switch.wm_wasser"]["state"] = "on"
+        cmd = {"entity_id": "select.wm_ausgewahltes_programm", "domain": "select", "action": "start_program"}
+
+        def run_one(i, data):
+            before = len(self.w.calls)
+            self.w.commands = [{"id": i, **cmd, "data": data}]
+            self.c.pull()
+            return [(u.split("/services/")[1], b) for m, u, h, b in self.w.calls[before:] if "/services/" in u]
+        self.assertEqual(run_one(1, {"finish_in": 9000}), [("home_connect/set_program_and_options", {
+            "device_id": "devW", "affects_to": "active_program", "program": program,
+            "b_s_h_common_option_finish_in_relative": 9000,
+            "laundry_care_washer_option_temperature": t + "temperature_g_c_40", "laundry_care_washer_option_water_plus": True})])
+        # Ohne Endzeit bleibt alles beim normalen Start
+        self.assertEqual(run_one(2, {}), [("home_connect/start_selected_program", {"device_id": "devW"})])
+        # Wartet die Maschine schon, wird nur die Endzeit geändert
+        status = {"entity_id": "sensor.wm_betriebszustand", "state": "delayedstart", "attributes": {}}
+        self.w.states.append(status)
+        self.c.controls["sensor.wm_betriebszustand"] = self.c.controls[cmd["entity_id"]]
+        self.assertEqual(run_one(4, {"finish_in": 7200}), [("home_connect/set_program_and_options", {
+            "device_id": "devW", "affects_to": "active_program", "b_s_h_common_option_finish_in_relative": 7200})])
+        status["state"] = "ready"
+        # Ohne gewähltes Programm startet nichts
+        state["select.wm_ausgewahltes_programm"]["state"] = "unknown"
+        self.assertEqual(run_one(3, {"finish_in": 9000}), [])
+        self.assertEqual([b["p_command"] for b in self.rpcs("connector_report")], [3])
+
     def test_slow_commands_are_queued(self):
         import queue
         self.controls()
