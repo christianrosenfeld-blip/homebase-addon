@@ -92,6 +92,15 @@ class ConnectorTest(unittest.TestCase):
         h = [h for m, u, h, b in self.w.calls if "/rpc/" in u][0]
         self.assertEqual(h, {"apikey": "sb_publishable_x"})
 
+    def test_released_switches_and_scenes_only(self):
+        c = run.Connector(run.decode_code(code()), "ha-token", self.w, released=["scene.andere"])
+        c.refresh_entities()
+        c.sync(full=True)
+        ids = [d["entity_id"] for d in self.rpcs("connector_sync")[0]["p_devices"]]
+        self.assertEqual(ids, ["light.wohnzimmer"])
+        self.assertFalse(c.allowed({"id": 1, "entity_id": "scene.abend", "domain": "scene", "action": "turn_on", "data": {}}))
+        self.assertTrue(c.allowed({"id": 2, "entity_id": "light.wohnzimmer", "domain": "light", "action": "turn_on", "data": {}}))
+
     def test_partial_sync_only_changes(self):
         self.c.refresh_entities()
         self.c.sync(full=True)
