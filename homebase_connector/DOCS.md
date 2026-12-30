@@ -5,6 +5,10 @@ Verbindet dieses Home Assistant mit eurem HOMEBASE-Haushalt.
 1. In HOMEBASE unter **Haushalt → Zuhause → Home Assistant verbinden** einen Verbindungscode erzeugen (nur Admins).
 2. Den Code hier unter **Konfiguration → code** einfügen, speichern und das Add-on starten.
 
+3. Empfohlen: Unter **Konfiguration → freigabe** die Schalter und Szenen eintragen, die HOMEBASE sehen und schalten darf,
+   je Zeile eine Entität (z. B. `switch.kaffeemaschine`, `scene.abend`). Ist die Liste leer, sind alle freigegeben.
+   Türöffner, Garage und Alarm gehören nicht hinein. Lichter, Heizung und Bedienelemente von Saugroboter und Waschmaschine sind davon nicht betroffen.
+
 Was der Connector tut:
 - Er meldet Lichter, Schalter, Szenen und die Sensoren von Home Connect (z. B. Waschmaschine) samt Raum an HOMEBASE.
 - Von Saugrobotern (Roborock) meldet er zusätzlich Restlaufzeiten der Verschleißteile und Störungen, damit HOMEBASE an die Wartung erinnern kann.

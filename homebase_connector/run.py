@@ -381,7 +381,9 @@ def valid_command(c: dict) -> bool:
 
 
 class Connector:
-    def __init__(self, cfg: dict, ha_token: str, http_fn=http):
+    def __init__(self, cfg: dict, ha_token: str, http_fn=http, released=()):
+        # Freigegebene Schalter und Szenen. Leer: alle, wie bisher
+        self.released = {str(e).strip() for e in released if str(e).strip()}
         self.cfg, self.ha_token, self.http = cfg, ha_token, http_fn
         self.areas: dict[str, str] = {}
         self.sent: dict[str, dict] = {}
@@ -414,10 +416,13 @@ class Connector:
     def ha(self, method: str, path: str, body=None, timeout: float = 10):
         return self.http(method, HA_API + path, {"Authorization": f"Bearer {self.ha_token}"}, body, timeout)
 
+    def may_share(self, entity: str) -> bool:
+        return not self.released or entity.split(".")[0] not in ("switch", "scene") or entity in self.released
+
     def refresh_entities(self):
         rendered = self.ha("POST", "/template", {"template": ENTITY_TEMPLATE})
         pairs = json.loads(rendered) if isinstance(rendered, str) else rendered
-        self.areas = {e: a for e, a in pairs if e.split(".")[0] in SYNC_DOMAINS}
+        self.areas = {e: a for e, a in pairs if e.split(".")[0] in SYNC_DOMAINS and self.may_share(e)}
         try:
             rendered = self.ha("POST", "/template", {"template": ROBOT_TEMPLATE})
             rows = json.loads(rendered) if isinstance(rendered, str) else rendered
@@ -534,6 +539,9 @@ class Connector:
     def allowed(self, c: dict) -> bool:
         """Auswahlen, Knöpfe und Programmstart nur bei Geräten und Werten, die Home Assistant selbst gemeldet hat."""
         if not valid_command(c):
+            return False
+        # Nicht Freigegebenes wird nicht gemeldet und auch auf Verlangen nicht geschaltet
+        if not self.may_share(c["entity_id"]) and c["entity_id"] not in self.sent:
             return False
         attrs = (self.sent.get(c["entity_id"]) or {}).get("attributes") or {}
         data = c.get("data") or {}
@@ -870,7 +878,9 @@ def main():
         log.error("Kein Zugang zu Home Assistant (SUPERVISOR_TOKEN fehlt). Bitte das Add-on neu installieren.")
         time.sleep(300)
         return
-    conn = Connector(cfg, token)
+    conn = Connector(cfg, token, released=options.get("freigabe") or [])
+    if conn.released:
+        log.info("Freigabeliste aktiv: %d Schalter und Szenen", len(conn.released))
     conn.slow, conn.music, conn.tv = queue.Queue(), queue.Queue(), queue.Queue()
     for jobs in (conn.slow, conn.music, conn.tv):
         threading.Thread(target=conn.run_queue, args=(jobs,), daemon=True).start()
